@@ -1489,17 +1489,44 @@ function handle_action_explain() {
     $t_start = microtime(true);
 
     // ── 1. 그래프 사실표 ──
+    $intent_ko = !$eval_mode ? docent_sanitize_text($_POST['intent_ko'] ?? '', 200, false) : '';
+    $kw_list = !$eval_mode ? array_values(array_filter(array_map(
+        fn($kw) => docent_sanitize_text((string)$kw, 100, false),
+        docent_decode_json_array('keywords', 10, 100)
+    ))) : [];
+    $graph_query = trim($term . ($intent_ko !== '' ? ' ' . $intent_ko : '') . ($kw_list ? ' ' . implode(' ', $kw_list) : ''));
+
     $graph_block = '';
     $collected = ['rows' => [], 'entities' => [], 'persons' => [], 'timeline' => null];
     if (!$no_graph) {
         $pre = json_decode($_POST['narrative'] ?? '', true);
-        $collected = is_array($pre) && isset($pre['rows']) && is_array($pre['rows']) ? docent_clean_collected($pre) : graphrag_collect_rows($term);
+        $has_pre = is_array($pre) && (!empty($pre['rows']) || !empty($pre['persons']) || !empty($pre['timeline']['items']));
+        $collected = $has_pre ? docent_clean_collected($pre) : graphrag_collect_rows($graph_query);
         $graph_block = docent_graph_facts($collected, $lang);
+        if (!$eval_mode && $graph_block === '') {
+            $ev_in = json_decode($_POST['evidences'] ?? '[]', true);
+            if (is_array($ev_in) && !empty($ev_in)) {
+                $ev_lines = [$lang === 'ko' ? '[그래프 사실표]' : '[Graph facts]'];
+                foreach (array_slice($ev_in, 0, 15) as $ev) {
+                    if (!is_array($ev)) continue;
+                    $doc = docent_sanitize_text((string)($ev['doc'] ?? ''), 120, false);
+                    $quote = docent_sanitize_text((string)($ev['quote'] ?? $ev['text'] ?? ''), 300, false);
+                    if ($doc !== '' || $quote !== '') $ev_lines[] = '· ' . ($doc !== '' ? "{$doc}: " : '') . $quote;
+                }
+                if (count($ev_lines) > 1) $graph_block = implode("\n", $ev_lines);
+            }
+        }
     }
 
     // ── 2. 기록: 그래프 사실표가 인용한 기록 몇 건(검색에 없는 것) → 검색된 기록 ──
     // 평가 모드에서는 검색기가 없으면 실패한다: 다른 조건으로 조용히 평가되지 않도록.
-    $retrieved = docent_retrieve_records($term, $eval_mode);
+    $retrieve_query = (!$eval_mode && $intent_ko !== '' && !preg_match('/[가-힣]/u', $term))
+        ? trim($intent_ko . ($kw_list ? ' ' . implode(' ', $kw_list) : ''))
+        : $term;
+    $retrieved = docent_retrieve_records($retrieve_query, $eval_mode);
+    if (!$eval_mode && empty($retrieved)) {
+        $retrieved = docent_decode_json_array('pg_texts', 30, 1500);
+    }
     $have = [];
     foreach ($retrieved as $line) {
         if (preg_match('/^\[[^\].]*\.(raw_[a-z_]+)\]\s+node=\S*\s+rowid=(\d+)/u', $line, $hm)) $have["{$hm[1]}-{$hm[2]}"] = true;

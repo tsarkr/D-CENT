@@ -819,11 +819,6 @@
                 `[Language] Query language: ${detectedName} → translated to Korean to search the Korean knowledge graph`), 'done');
             updateExplainLangBadge(detectedLang);
 
-            /* 서사 경로: graph와 동시에 별도 요청으로 계산 (해설 단계에서 재사용) */
-            narrativePromise = api('narrative', {term})
-                .then(r => { lastNarrative = (r && Array.isArray(r.rows) && r.rows.length) ? r : null; return lastNarrative; })
-                .catch(err => { logSystem(`⚠️ ${tr('narrative 생략', 'narrative skipped')}: ${err.message}`); return null; });
-
             /* 1. Graph: 외국어는 analyze의 한국어 변환을 먼저 반영 */
             const s2 = addStep('🔍', tr(`지식그래프에서 "${kws.join(', ')}" 탐색 중...`, `Searching the knowledge graph for "${kws.join(', ')}"...`));
             if ($reasoningTitle) $reasoningTitle.textContent=tr('지식그래프 사료 탐색 중...', 'Searching the knowledge graph...');
@@ -846,6 +841,10 @@
             });
             let analyzed, analysis;
             if (detectedLang === 'ko') {
+                /* 서사 경로: graph와 동시에 별도 요청으로 계산 (해설 단계에서 재사용) */
+                narrativePromise = api('narrative', {term})
+                    .then(r => { lastNarrative = (r && ((Array.isArray(r.rows) && r.rows.length) || (r.timeline && Array.isArray(r.timeline.items) && r.timeline.items.length))) ? r : null; return lastNarrative; })
+                    .catch(err => { logSystem(`⚠️ ${tr('narrative 생략', 'narrative skipped')}: ${err.message}`); return null; });
                 gd = await api('graph',{
                     term,
                     keywords: JSON.stringify(kws),
@@ -861,6 +860,10 @@
                     ? analysis.search_keywords
                     : (Array.isArray(analysis.keywords) && analysis.keywords.length > 0 ? analysis.keywords : kws);
                 const analyzedIntentKo = analysis.analyzed_intent_ko || analysis.intent_ko || term;
+                const narrativeTerm = [analyzedIntentKo, ...analyzedKeywords].filter(Boolean).join(' ').slice(0, 180) || term;
+                narrativePromise = api('narrative', {term: narrativeTerm})
+                    .then(r => { lastNarrative = (r && ((Array.isArray(r.rows) && r.rows.length) || (r.timeline && Array.isArray(r.timeline.items) && r.timeline.items.length))) ? r : null; return lastNarrative; })
+                    .catch(err => { logSystem(`⚠️ ${tr('narrative 생략', 'narrative skipped')}: ${err.message}`); return null; });
                 gd = await api('graph',{
                     term,
                     keywords: JSON.stringify(analyzedKeywords),
@@ -974,6 +977,8 @@
             }
             const fd=new FormData();
             fd.append('term',term); fd.append('focus',focus); fd.append('lang',lang);
+            if(analysisResult?.analyzed_intent_ko) fd.append('intent_ko',analysisResult.analyzed_intent_ko);
+            if(Array.isArray(analysisResult?.search_keywords)) fd.append('keywords',JSON.stringify(analysisResult.search_keywords));
             fd.append('evidences',JSON.stringify(lastEvidences));
             fd.append('pg_texts',JSON.stringify(pgPrefetchTexts));
             if(lastNarrative) fd.append('narrative',JSON.stringify(lastNarrative));
