@@ -24,7 +24,9 @@ function curl_exec($handle) {
     }
     if (isset($handle->options[CURLOPT_WRITEFUNCTION])) {
         if ($GLOBALS['transport'] === 'unfinished') unset($response['candidates'][0]['finishReason']);
-        ($handle->options[CURLOPT_WRITEFUNCTION])($handle, 'data: ' . json_encode($response) . "\n\n");
+        $w = $handle->options[CURLOPT_WRITEFUNCTION];
+        $w($handle, ": keep-alive\n\n");
+        $w($handle, 'data: ' . json_encode($response) . "\n\n");
         return true;
     }
     if ($GLOBALS['transport'] === 'retriever') {
@@ -72,8 +74,9 @@ catch (RuntimeException $e) { check(!($e instanceof LogicException), 'Missing fi
 check($GLOBALS['calls'] === 1, 'Unfinished output must not trigger model fallback');
 $GLOBALS['transport'] = 'ok';
 $text = '';
-stream_llm([], function($chunk) use (&$text) { $text .= $chunk; });
-check($text === 'answer', 'Finished stream must succeed');
+$heartbeats = 0;
+stream_llm([], function($chunk) use (&$text) { $text .= $chunk; }, 8192, null, null, function() use (&$heartbeats) { $heartbeats++; });
+check($text === 'answer' && $heartbeats > 0, 'Finished stream must succeed and pass SSE keepalive heartbeats');
 $settings['GEMINI_API_KEY'] = '';
 try { call_llm([]); throw new LogicException('Missing key accepted'); }
 catch (RuntimeException $e) { check(!($e instanceof LogicException), 'Missing key must throw'); }
@@ -107,6 +110,16 @@ $req = docent_llm_request('gemini', 'g', 'k', [['role' => 'system', 'content' =>
 check($req['body']['system_instruction']['parts'][0]['text'] === 'sys' && $req['body']['contents'][0]['role'] === 'model', 'Gemini roles');
 check($req['body']['generationConfig']['response_mime_type'] === 'application/json', 'Gemini JSON mode');
 check(_llm_unfence_json("```json\n{\"a\":1}\n```") === '{"a":1}', 'Fenced JSON is unwrapped');
+// Token usage extraction across Gemini, DeepSeek, and Ollama, plus stream_options for DeepSeek.
+$ds_stream = docent_llm_request('deepseek', 'deepseek-chat', 'k', [['role' => 'user', 'content' => 'q']], false, $s, true);
+check(($ds_stream['body']['stream_options']['include_usage'] ?? false) === true, 'DeepSeek stream requests usage');
+check(docent_llm_extract_usage('deepseek', ['usage' => ['prompt_tokens' => 120, 'completion_tokens' => 45]]) === ['input_tokens' => 120, 'output_tokens' => 45], 'DeepSeek usage parsed');
+check(docent_llm_extract_usage('gemini', ['usageMetadata' => ['promptTokenCount' => 200, 'candidatesTokenCount' => 80]]) === ['input_tokens' => 200, 'output_tokens' => 80], 'Gemini usage parsed');
+check(docent_llm_extract_usage('ollama', ['prompt_eval_count' => 310, 'eval_count' => 95]) === ['input_tokens' => 310, 'output_tokens' => 95], 'Ollama usage parsed');
+docent_reset_token_usage();
+_llm_record_usage(['input_tokens' => 100, 'output_tokens' => 50], [], 'ok', 'deepseek-chat');
+$tu = docent_get_token_usage();
+check($tu['input_tokens'] === 100 && $tu['output_tokens'] === 50 && $tu['total_tokens'] === 150 && $tu['estimated'] === false, 'Exact token usage recorded');
 // Ollama streams one JSON object per line, and the last line need not end with a newline.
 $GLOBALS['transport'] = 'ollama';
 $GLOBALS['calls'] = 0;

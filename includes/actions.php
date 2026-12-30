@@ -83,7 +83,8 @@ function handle_action_analyze() {
         "intent" => $new_intent,
         "keywords" => $new_keywords,
         "focus" => $new_focus,
-        "explanation" => $new_intent_ko
+        "explanation" => $new_intent_ko,
+        "token_usage" => docent_get_token_usage(),
     ];
     
     echo json_encode($output, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_IGNORE);
@@ -1390,7 +1391,8 @@ function handle_action_graph() {
         "record_refs" => $record_refs,
         "generated_cypher" => $generated_cypher,
         "cypher_executed" => ($cypher_count > 0),
-        "cypher_record_count" => $cypher_count
+        "cypher_record_count" => $cypher_count,
+        "token_usage" => docent_get_token_usage(),
     ], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_IGNORE);
 }
 
@@ -1475,16 +1477,33 @@ function handle_action_explain() {
         $two_call = (string)($_POST['two_call'] ?? '') === '1';
     }
 
+    @set_time_limit(300);
     $is_stream = !$eval_mode && (isset($_GET['stream']) || isset($_POST['stream']));
+    $last_sse_flush = microtime(true);
+    $sse_heartbeat = null;
     if ($is_stream) {
         if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+        @ini_set('zlib.output_compression', '0');
+        @ini_set('implicit_flush', '1');
+        if (function_exists('apache_setenv')) @apache_setenv('no-gzip', '1');
         header('Content-Type: text/event-stream; charset=utf-8');
         header('Cache-Control: no-cache, no-transform');
         header('X-Accel-Buffering: no');
-        header('Connection: keep-alive');
         while (ob_get_level()) ob_end_clean();
-        echo ": keepalive\n\n";
+        // Pad opening SSE comment past 2 KB so PHP-FPM / mod_proxy_fcgi flushes headers immediately,
+        // and omit Connection: keep-alive (forbidden on HTTP/2 responses per RFC 9113 §8.2.2).
+        echo ':' . str_repeat(' ', 2048) . "\n\n";
         flush();
+        $last_sse_flush = microtime(true);
+        $sse_heartbeat = function () use (&$last_sse_flush): void {
+            $now = microtime(true);
+            if (($now - $last_sse_flush) >= 10.0) {
+                echo ": ping\n\n";
+                if (ob_get_level()) ob_flush();
+                flush();
+                $last_sse_flush = $now;
+            }
+        };
     }
     $t_start = microtime(true);
 
@@ -1500,8 +1519,9 @@ function handle_action_explain() {
     $collected = ['rows' => [], 'entities' => [], 'persons' => [], 'timeline' => null];
     if (!$no_graph) {
         $pre = json_decode($_POST['narrative'] ?? '', true);
-        $has_pre = is_array($pre) && (!empty($pre['rows']) || !empty($pre['persons']) || !empty($pre['timeline']['items']));
+        $has_pre = is_array($pre) && isset($pre['rows']) && is_array($pre['rows']);
         $collected = $has_pre ? docent_clean_collected($pre) : graphrag_collect_rows($graph_query);
+        if ($sse_heartbeat !== null) $sse_heartbeat();
         $graph_block = docent_graph_facts($collected, $lang);
         if (!$eval_mode && $graph_block === '') {
             $ev_in = json_decode($_POST['evidences'] ?? '[]', true);
@@ -1523,7 +1543,7 @@ function handle_action_explain() {
     $retrieve_query = (!$eval_mode && $intent_ko !== '' && !preg_match('/[가-힣]/u', $term))
         ? trim($intent_ko . ($kw_list ? ' ' . implode(' ', $kw_list) : ''))
         : $term;
-    $retrieved = docent_retrieve_records($retrieve_query, $eval_mode);
+    $retrieved = docent_retrieve_records($retrieve_query, $eval_mode, $sse_heartbeat);
     if (!$eval_mode && empty($retrieved)) {
         $retrieved = docent_decode_json_array('pg_texts', 30, 1500);
     }
@@ -1590,11 +1610,13 @@ function handle_action_explain() {
     $llm_calls++;
 
     if ($is_stream) {
-        stream_llm($messages, function($chunk) {
+        stream_llm($messages, function($chunk) use (&$last_sse_flush) {
             echo "data: " . json_encode(["chunk" => $chunk], JSON_UNESCAPED_UNICODE) . "\n\n";
             if (ob_get_level()) ob_flush();
             flush();
-        }, 8192, 0.1, 0.85);
+            $last_sse_flush = microtime(true);
+        }, 8192, 0.1, 0.85, $sse_heartbeat);
+        echo "data: " . json_encode(["usage" => docent_get_token_usage()], JSON_UNESCAPED_UNICODE) . "\n\n";
         echo "data: [DONE]\n\n";
         if (ob_get_level()) ob_flush();
         flush();
@@ -1602,8 +1624,8 @@ function handle_action_explain() {
     }
 
     $t_gen = microtime(true);
-    $res = call_llm($messages, false, $gen_max_tokens, $gen_temperature ?? 0.1, $gen_top_p ?? 0.85, $eval_mode ? 180 : 60);
-    $out = ["text" => $res];
+    $res = call_llm($messages, false, $gen_max_tokens, $gen_temperature ?? 0.1, $gen_top_p ?? 0.85, 180);
+    $out = ["text" => $res, "token_usage" => docent_get_token_usage()];
     if ($eval_mode) {
         $out += [
             "context" => $context_str,

@@ -117,17 +117,21 @@ function docent_llm_request(string $provider, string $model, string $key, array 
         return ['url' => "{$host}/api/chat", 'headers' => ['Content-Type: application/json'], 'body' => $body];
     }
     if ($provider === 'deepseek') {
+        $body = [
+            'model' => $model,
+            'messages' => _llm_chat_messages($msgs),
+            'temperature' => $s['temperature'],
+            'top_p' => $s['top_p'],
+            'max_tokens' => $s['max_tokens'],
+            'stream' => $stream,
+        ];
+        if ($stream) {
+            $body['stream_options'] = ['include_usage' => true];
+        }
         return [
             'url' => 'https://api.deepseek.com/chat/completions',
             'headers' => ['Content-Type: application/json', "Authorization: Bearer {$key}"],
-            'body' => [
-                'model' => $model,
-                'messages' => _llm_chat_messages($msgs),
-                'temperature' => $s['temperature'],
-                'top_p' => $s['top_p'],
-                'max_tokens' => $s['max_tokens'],
-                'stream' => $stream,
-            ],
+            'body' => $body,
         ];
     }
     $system_prompt = '';
@@ -154,17 +158,96 @@ function docent_llm_request(string $provider, string $model, string $key, array 
     ];
 }
 
-/** 동기 응답에서 [본문, 실제 모델 버전]. */
+/** 응답 JSON에서 제공자가 돌려준 입출력 토큰 수를 추출한다. 정보가 없으면 null. */
+function docent_llm_extract_usage(string $provider, array $data): ?array {
+    if ($provider === 'ollama') {
+        if (!isset($data['prompt_eval_count']) && !isset($data['eval_count'])) return null;
+        return [
+            'input_tokens' => max(0, (int)($data['prompt_eval_count'] ?? 0)),
+            'output_tokens' => max(0, (int)($data['eval_count'] ?? 0)),
+        ];
+    }
+    if ($provider === 'deepseek') {
+        $u = $data['usage'] ?? null;
+        if (!is_array($u) || (!isset($u['prompt_tokens']) && !isset($u['completion_tokens']))) return null;
+        return [
+            'input_tokens' => max(0, (int)($u['prompt_tokens'] ?? 0)),
+            'output_tokens' => max(0, (int)($u['completion_tokens'] ?? 0)),
+        ];
+    }
+    $um = $data['usageMetadata'] ?? null;
+    if (!is_array($um) || (!isset($um['promptTokenCount']) && !isset($um['candidatesTokenCount']) && !isset($um['totalTokenCount']))) {
+        return null;
+    }
+    $in = max(0, (int)($um['promptTokenCount'] ?? 0));
+    $out = max(0, (int)($um['candidatesTokenCount'] ?? 0) + (int)($um['thoughtsTokenCount'] ?? 0));
+    if ($out === 0 && isset($um['totalTokenCount']) && (int)$um['totalTokenCount'] > $in) {
+        $out = (int)$um['totalTokenCount'] - $in;
+    }
+    return ['input_tokens' => $in, 'output_tokens' => $out];
+}
+
+/** 현재 PHP 요청 안의 누적 토큰 사용량을 초기화한다. */
+function docent_reset_token_usage(): void {
+    $GLOBALS['docent_token_usage'] = [
+        'input_tokens' => 0,
+        'output_tokens' => 0,
+        'total_tokens' => 0,
+        'calls' => 0,
+        'model' => '',
+        'estimated' => false,
+    ];
+}
+
+/** 현재 PHP 요청 안에서 누적된 LLM 입출력 토큰 사용량을 돌려준다. */
+function docent_get_token_usage(): array {
+    if (!isset($GLOBALS['docent_token_usage']) || !is_array($GLOBALS['docent_token_usage'])) {
+        docent_reset_token_usage();
+    }
+    return $GLOBALS['docent_token_usage'];
+}
+
+/** 한 번의 LLM 호출 토큰 사용량을 기록(제공자 수치가 없으면 글자 수/3 추정치 사용). */
+function _llm_record_usage(?array $usage, array $msgs, string $output, string $version): void {
+    if (!isset($GLOBALS['docent_token_usage']) || !is_array($GLOBALS['docent_token_usage'])) {
+        docent_reset_token_usage();
+    }
+    $estimated = false;
+    if ($usage !== null && (($usage['input_tokens'] ?? 0) > 0 || ($usage['output_tokens'] ?? 0) > 0)) {
+        $in_tok = (int)$usage['input_tokens'];
+        $out_tok = (int)$usage['output_tokens'];
+    } else {
+        $prompt_chars = 0;
+        foreach ($msgs as $m) {
+            $prompt_chars += mb_strlen((string)($m['content'] ?? ''));
+        }
+        $out_chars = mb_strlen($output);
+        $in_tok = $prompt_chars > 0 ? max(1, (int)round($prompt_chars / 3)) : 0;
+        $out_tok = $out_chars > 0 ? max(1, (int)round($out_chars / 3)) : 0;
+        $estimated = true;
+    }
+    $GLOBALS['docent_token_usage']['input_tokens'] += $in_tok;
+    $GLOBALS['docent_token_usage']['output_tokens'] += $out_tok;
+    $GLOBALS['docent_token_usage']['total_tokens'] += ($in_tok + $out_tok);
+    $GLOBALS['docent_token_usage']['calls'] += 1;
+    $GLOBALS['docent_token_usage']['model'] = $version;
+    if ($estimated) {
+        $GLOBALS['docent_token_usage']['estimated'] = true;
+    }
+}
+
+/** 동기 응답에서 [본문, 실제 모델 버전, 토큰 사용량]. */
 function docent_llm_parse_response(string $provider, string $res, string $model): array {
     $data = json_decode($res, true);
-    if (!is_array($data)) return ['', $model];
-    if ($provider === 'ollama') return [(string)($data['message']['content'] ?? ''), (string)($data['model'] ?? $model)];
-    if ($provider === 'deepseek') return [(string)($data['choices'][0]['message']['content'] ?? ''), (string)($data['model'] ?? $model)];
+    if (!is_array($data)) return ['', $model, null];
+    $usage = docent_llm_extract_usage($provider, $data);
+    if ($provider === 'ollama') return [(string)($data['message']['content'] ?? ''), (string)($data['model'] ?? $model), $usage];
+    if ($provider === 'deepseek') return [(string)($data['choices'][0]['message']['content'] ?? ''), (string)($data['model'] ?? $model), $usage];
     $content = '';
     foreach (($data['candidates'][0]['content']['parts'] ?? []) as $part) {
         if (isset($part['text'])) $content .= $part['text'];
     }
-    return [$content, (string)($data['modelVersion'] ?? $model)];
+    return [$content, (string)($data['modelVersion'] ?? $model), $usage];
 }
 
 /**
@@ -237,10 +320,11 @@ function call_llm($msgs, $is_json = false, $max_tokens = null, $temperature = nu
             }
             continue;
         }
-        [$content, $version] = docent_llm_parse_response($provider, (string)$res, $model);
+        [$content, $version, $usage] = docent_llm_parse_response($provider, (string)$res, $model);
         if ($is_json) $content = _llm_unfence_json($content);
         if (trim($content) !== '') {
             $GLOBALS['docent_model_versions'][$version] = ($GLOBALS['docent_model_versions'][$version] ?? 0) + 1;
+            _llm_record_usage($usage, $msgs, $content, $version);
             return $content;
         }
     }
@@ -250,10 +334,12 @@ function call_llm($msgs, $is_json = false, $max_tokens = null, $temperature = nu
 /**
  * 스트리밍 호출. 끝 표시까지 받은 경우만 성공이다. 일부를 보낸 뒤 끊기면 다른 모델의 답을 이어 붙이지 않고 예외.
  */
-function stream_llm($msgs, callable $on_chunk, $max_tokens = 8192, $temperature = null, $top_p = null) {
+function stream_llm($msgs, callable $on_chunk, $max_tokens = 8192, $temperature = null, $top_p = null, ?callable $on_heartbeat = null) {
     $provider = docent_llm_provider();
     $key = docent_llm_api_key($provider);
     $sampling = _llm_sampling($max_tokens, $temperature, $top_p);
+    $timeout = $provider === 'ollama' ? 300 : 240;
+    @set_time_limit(max(300, $timeout + 60));
     // SSE는 빈 줄로 사건을 나누고, Ollama는 줄마다 JSON 하나를 보낸다.
     $separator = $provider === 'ollama' ? '/^(.*?)\r?\n/s' : '/^(.*?)(?:\r?\n\r?\n)/s';
 
@@ -261,29 +347,49 @@ function stream_llm($msgs, callable $on_chunk, $max_tokens = 8192, $temperature 
         $req = docent_llm_request($provider, $model, $key, $msgs, false, $sampling, true);
         $buffer = '';
         $delivered = 0;
+        $output_acc = '';
+        $stream_usage = null;
+        $actual_version = $model;
         $finished = false;
-        $consume = function(string $block) use (&$delivered, &$finished, $on_chunk, $provider) {
+        $consume = function(string $block) use (&$delivered, &$output_acc, &$stream_usage, &$actual_version, &$finished, $on_chunk, $on_heartbeat, $provider) {
             foreach (preg_split('/\r?\n/', $block) as $line) {
                 $line = trim($line);
                 if ($provider !== 'ollama') {
+                    if ($line === '' || str_starts_with($line, ':')) {
+                        if ($on_heartbeat !== null) $on_heartbeat();
+                        continue;
+                    }
                     if (!str_starts_with($line, 'data: ')) continue;
                     $line = trim(substr($line, 6));
                     if ($line === '[DONE]') { $finished = true; continue; }
                 }
                 $parsed = json_decode($line, true);
                 if (!is_array($parsed)) continue;
+                if (!empty($parsed['model'])) $actual_version = (string)$parsed['model'];
+                elseif (!empty($parsed['modelVersion'])) $actual_version = (string)$parsed['modelVersion'];
+                $u = docent_llm_extract_usage($provider, $parsed);
+                if ($u !== null) {
+                    $stream_usage = [
+                        'input_tokens' => $u['input_tokens'] > 0 ? $u['input_tokens'] : ($stream_usage['input_tokens'] ?? 0),
+                        'output_tokens' => $u['output_tokens'] > 0 ? $u['output_tokens'] : ($stream_usage['output_tokens'] ?? 0),
+                    ];
+                }
                 [$texts, $done] = docent_llm_parse_chunk($provider, $parsed);
-                foreach ($texts as $text) { $delivered++; $on_chunk($text); }
+                foreach ($texts as $text) {
+                    $delivered++;
+                    $output_acc .= $text;
+                    $on_chunk($text);
+                }
                 if ($done) $finished = true;
             }
         };
         $ch = curl_init($req['url']);
-        curl_setopt_array($ch, [
+        $curl_opts = [
             CURLOPT_POST => true,
             CURLOPT_POSTFIELDS => _llm_encode($req['body']),
             CURLOPT_HTTPHEADER => $req['headers'],
-            CURLOPT_CONNECTTIMEOUT => 8,
-            CURLOPT_TIMEOUT => $provider === 'ollama' ? 300 : 90,
+            CURLOPT_CONNECTTIMEOUT => 10,
+            CURLOPT_TIMEOUT => $timeout,
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_WRITEFUNCTION => function($ch, $data) use (&$buffer, $consume, $separator) {
@@ -294,13 +400,29 @@ function stream_llm($msgs, callable $on_chunk, $max_tokens = 8192, $temperature 
                 }
                 return strlen($data);
             },
-        ]);
+        ];
+        if (defined('CURLOPT_LOW_SPEED_LIMIT') && defined('CURLOPT_LOW_SPEED_TIME')) {
+            $curl_opts[CURLOPT_LOW_SPEED_LIMIT] = 1;
+            $curl_opts[CURLOPT_LOW_SPEED_TIME] = 90;
+        }
+        if ($on_heartbeat !== null && defined('CURLOPT_NOPROGRESS') && defined('CURLOPT_PROGRESSFUNCTION')) {
+            $curl_opts[CURLOPT_NOPROGRESS] = false;
+            $curl_opts[CURLOPT_PROGRESSFUNCTION] = static function () use ($on_heartbeat): int {
+                $on_heartbeat();
+                return 0;
+            };
+        }
+        curl_setopt_array($ch, $curl_opts);
         curl_exec($ch);
         if (trim($buffer) !== '') $consume($buffer); // 마지막 줄에 줄바꿈이 없을 때
         $curl_errno = curl_errno($ch);
         $http_code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
 
-        if ($delivered > 0 && $finished && $curl_errno === 0 && $http_code === 200) return;
+        if ($delivered > 0 && $finished && $curl_errno === 0 && $http_code === 200) {
+            $GLOBALS['docent_model_versions'][$actual_version] = ($GLOBALS['docent_model_versions'][$actual_version] ?? 0) + 1;
+            _llm_record_usage($stream_usage, $msgs, $output_acc, $actual_version);
+            return;
+        }
         // Never concatenate a new model's answer after an interrupted partial response.
         if ($delivered > 0) throw new RuntimeException('LLM stream interrupted.');
         error_log(sprintf('stream_llm %s/%s failed (HTTP %d, cURL %d) — trying next model', $provider, $model, $http_code, $curl_errno));

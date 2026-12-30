@@ -17,7 +17,7 @@ function docent_retriever_url(): string {
 }
 
 /** 검색 서비스에 JSON 요청. 실패하면 RuntimeException. */
-function _docent_retriever_request(string $path, ?array $payload, int $timeout): array {
+function _docent_retriever_request(string $path, ?array $payload, int $timeout, ?callable $on_wait = null): array {
     $url = docent_retriever_url();
     if ($url === '') throw new RuntimeException('DOCENT_RETRIEVER_URL is not set.');
     $ch = curl_init($url . $path);
@@ -30,6 +30,13 @@ function _docent_retriever_request(string $path, ?array $payload, int $timeout):
     if ($payload !== null) {
         $options[CURLOPT_POST] = true;
         $options[CURLOPT_POSTFIELDS] = json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_IGNORE);
+    }
+    if ($on_wait !== null && defined('CURLOPT_NOPROGRESS') && defined('CURLOPT_PROGRESSFUNCTION')) {
+        $options[CURLOPT_NOPROGRESS] = false;
+        $options[CURLOPT_PROGRESSFUNCTION] = static function () use ($on_wait): int {
+            $on_wait();
+            return 0;
+        };
     }
     curl_setopt_array($ch, $options);
     $res = curl_exec($ch);
@@ -54,14 +61,14 @@ function docent_retriever_index(): ?array {
  * 질문으로 기록 청크를 찾아, 근거 조립(docent_assemble_context)이 읽는 한 줄 형식으로 돌려준다:
  * "[public.<table>] node=기록검색 rowid=<rowid> :: <text>". 순위가 높은 것부터.
  */
-function docent_retrieve_records(string $query, bool $required): array {
+function docent_retrieve_records(string $query, bool $required, ?callable $on_wait = null): array {
     if (docent_retriever_url() === '') {
         if ($required) throw new RuntimeException('DOCENT_RETRIEVER_URL is not set: the evaluation needs the record retriever.');
         return [];
     }
     try {
         $top_k = max(1, min(50, (int)get_cfg('DOCENT_RETRIEVER_TOP_K', '23')));
-        $data = _docent_retriever_request('/search', ['query' => $query, 'top_k' => $top_k], 60);
+        $data = _docent_retriever_request('/search', ['query' => $query, 'top_k' => $top_k], 60, $on_wait);
     } catch (\Throwable $e) {
         if ($required) throw $e;
         error_log('[Docent] record retriever unavailable: ' . $e->getMessage());

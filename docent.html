@@ -197,13 +197,16 @@
         <!-- ─── Reasoning Panel ─── -->
         <section id="reasoning-panel" class="hidden animate-fade-in mb-6">
             <div class="bg-white border border-ink-100 rounded-xl px-5 py-4 shadow-sm">
-                <div class="flex items-center gap-2 mb-3">
-                    <div class="flex gap-1">
-                        <span class="w-1.5 h-1.5 rounded-full bg-taegeuk-blue animate-pulse-dot" style="animation-delay:0s"></span>
-                        <span class="w-1.5 h-1.5 rounded-full bg-taegeuk-blue animate-pulse-dot" style="animation-delay:0.2s"></span>
-                        <span class="w-1.5 h-1.5 rounded-full bg-taegeuk-blue animate-pulse-dot" style="animation-delay:0.4s"></span>
+                <div class="flex items-center justify-between flex-wrap gap-2 mb-3">
+                    <div class="flex items-center gap-2">
+                        <div class="flex gap-1">
+                            <span class="w-1.5 h-1.5 rounded-full bg-taegeuk-blue animate-pulse-dot" style="animation-delay:0s"></span>
+                            <span class="w-1.5 h-1.5 rounded-full bg-taegeuk-blue animate-pulse-dot" style="animation-delay:0.2s"></span>
+                            <span class="w-1.5 h-1.5 rounded-full bg-taegeuk-blue animate-pulse-dot" style="animation-delay:0.4s"></span>
+                        </div>
+                        <span class="text-sm font-medium text-ink-500" id="reasoning-title">AI가 질의를 분석하고 있습니다...</span>
                     </div>
-                    <span class="text-sm font-medium text-ink-500" id="reasoning-title">AI가 질의를 분석하고 있습니다...</span>
+                    <span id="query-token-badge" class="hidden px-2.5 py-0.5 text-xs font-mono rounded-full bg-ink-50 text-ink-600 border border-ink-200 select-none"></span>
                 </div>
                 <div id="reasoning-steps" class="space-y-1.5 text-sm text-ink-400"></div>
             </div>
@@ -253,10 +256,11 @@
         <section id="explanation-section" class="hidden animate-slide-up mb-8">
             <div class="bg-white border border-ink-100 rounded-xl shadow-sm overflow-hidden">
                 <div class="px-5 sm:px-8 py-3.5 border-b border-ink-100 flex items-center justify-between flex-wrap gap-3 bg-white">
-                    <div class="flex items-center gap-2.5">
+                    <div class="flex items-center gap-2.5 flex-wrap">
                         <span class="text-lg">📖</span>
                         <h2 id="docent-title" class="text-base font-bold text-ink-800">도슨트 해설</h2>
                         <span id="current-explain-lang-badge" class="px-2.5 py-0.5 text-xs rounded-full bg-blue-50 text-blue-700 font-medium border border-blue-200">🇰🇷 한국어</span>
+                        <span id="explain-token-badge" class="hidden px-2.5 py-0.5 text-xs font-mono rounded-full bg-ink-50 text-ink-600 border border-ink-200 select-none"></span>
                     </div>
                     <div class="flex items-center gap-2 flex-wrap">
                         <div class="flex items-center gap-1 text-xs text-ink-400 bg-ink-50 px-2 py-1 rounded-lg border border-ink-100">

@@ -151,6 +151,7 @@
     let currentNodes = [];
     let currentEdges = [];
     let analysisResult = null;
+    let tokenStats = { totalIn: 0, totalOut: 0, anyEstimated: false, model: '', steps: [], lastExplain: null };
     let csrfToken = (typeof window !== 'undefined' && window.__PRELOADED_CSRF__) ? window.__PRELOADED_CSRF__ : '';
     let selectedUiLang = 'auto'; // 'auto' | 'ko' | 'en' | 'ja' | 'zh'
     let isSubmitting = false;
@@ -481,6 +482,7 @@
         if ($('legend-doc')) $('legend-doc').textContent = activeDict.legendDoc;
 
         updateInputLanguageBadge();
+        renderTokenBadges();
         logSystem(`${tr('UI 언어 전환', 'UI language')}: ${lang.toUpperCase()}`);
     }
 
@@ -772,6 +774,103 @@
         badge.textContent = labels[lang] || `🌐 ${lang.toUpperCase()}`;
     }
 
+    /* ━━━ Token Usage Tracking & Badges ━━━ */
+    const TOKEN_LABELS = {
+        ko: { in: '입력', out: '출력', total: '합계', est: '추정', analyze: '질의 분석', graph: '그래프 쿼리', explain: '해설 생성' },
+        en: { in: 'In', out: 'Out', total: 'Total', est: 'est.', analyze: 'Query analysis', graph: 'Graph query', explain: 'Commentary' },
+        ja: { in: '入力', out: '出力', total: '計', est: '推定', analyze: '質問分析', graph: 'グラフクエリ', explain: '解説生成' },
+        zh: { in: '输入', out: '输出', total: '共', est: '估算', analyze: '查询分析', graph: '图谱查询', explain: '解说生成' }
+    };
+
+    function getActiveTokenLang() {
+        if (selectedUiLang && selectedUiLang !== 'auto') return selectedUiLang;
+        return stepKo ? 'ko' : 'en';
+    }
+
+    function fmtNum(n) {
+        return Number(n || 0).toLocaleString('en-US');
+    }
+
+    function resetTokenStats() {
+        tokenStats = { totalIn: 0, totalOut: 0, anyEstimated: false, model: '', steps: [], lastExplain: null };
+        const qBadge = $('query-token-badge');
+        const eBadge = $('explain-token-badge');
+        if (qBadge) { qBadge.textContent = ''; qBadge.removeAttribute('title'); qBadge.classList.add('hidden'); }
+        if (eBadge) { eBadge.textContent = ''; eBadge.removeAttribute('title'); eBadge.classList.add('hidden'); }
+    }
+
+    function formatStepTokens(u) {
+        if (!u || (!u.input_tokens && !u.output_tokens)) return '';
+        const L = TOKEN_LABELS[getActiveTokenLang()] || TOKEN_LABELS.ko;
+        const approx = u.estimated ? '~' : '';
+        return `${L.in} ${approx}${fmtNum(u.input_tokens)} · ${L.out} ${approx}${fmtNum(u.output_tokens)} tok`;
+    }
+
+    function recordTokenUsage(stage, usage) {
+        if (!usage || typeof usage !== 'object') return;
+        const inTok = Number(usage.input_tokens || 0);
+        const outTok = Number(usage.output_tokens || 0);
+        if (inTok <= 0 && outTok <= 0) return;
+        const entry = {
+            stage,
+            input_tokens: inTok,
+            output_tokens: outTok,
+            total_tokens: inTok + outTok,
+            estimated: Boolean(usage.estimated),
+            model: String(usage.model || '')
+        };
+        tokenStats.totalIn += inTok;
+        tokenStats.totalOut += outTok;
+        if (entry.estimated) tokenStats.anyEstimated = true;
+        if (entry.model) tokenStats.model = entry.model;
+        tokenStats.steps.push(entry);
+        if (stage === 'explain') tokenStats.lastExplain = entry;
+        renderTokenBadges();
+        logSystem(`[Tokens:${stage}] in=${fmtNum(inTok)}, out=${fmtNum(outTok)}, total=${fmtNum(inTok + outTok)}${entry.model ? ` (${entry.model})` : ''}${entry.estimated ? ' [est]' : ''}`);
+    }
+
+    function renderTokenBadges() {
+        const L = TOKEN_LABELS[getActiveTokenLang()] || TOKEN_LABELS.ko;
+        const qBadge = $('query-token-badge');
+        const eBadge = $('explain-token-badge');
+        const totalAll = tokenStats.totalIn + tokenStats.totalOut;
+
+        const breakdownLines = [];
+        if (tokenStats.model) breakdownLines.push(`Model: ${tokenStats.model}`);
+        for (const s of tokenStats.steps) {
+            const stageName = L[s.stage] || s.stage;
+            const ap = s.estimated ? '~' : '';
+            breakdownLines.push(`• ${stageName}: ${L.in} ${ap}${fmtNum(s.input_tokens)} / ${L.out} ${ap}${fmtNum(s.output_tokens)} (${ap}${fmtNum(s.total_tokens)} tok)`);
+        }
+        if (totalAll > 0) {
+            const ap = tokenStats.anyEstimated ? '~' : '';
+            breakdownLines.push(`Σ ${L.total}: ${L.in} ${ap}${fmtNum(tokenStats.totalIn)} / ${L.out} ${ap}${fmtNum(tokenStats.totalOut)} (${ap}${fmtNum(totalAll)} tok)`);
+        }
+        const tooltip = breakdownLines.join('\n');
+
+        if (qBadge) {
+            if (totalAll > 0) {
+                const ap = tokenStats.anyEstimated ? '~' : '';
+                qBadge.textContent = `🪙 ${L.in} ${ap}${fmtNum(tokenStats.totalIn)} · ${L.out} ${ap}${fmtNum(tokenStats.totalOut)} (${L.total} ${ap}${fmtNum(totalAll)} tok)`;
+                qBadge.title = tooltip;
+                qBadge.classList.remove('hidden');
+            } else {
+                qBadge.classList.add('hidden');
+            }
+        }
+        if (eBadge) {
+            const ex = tokenStats.lastExplain;
+            if (ex && (ex.input_tokens > 0 || ex.output_tokens > 0)) {
+                const ap = ex.estimated ? '~' : '';
+                eBadge.textContent = `🪙 ${L.in} ${ap}${fmtNum(ex.input_tokens)} · ${L.out} ${ap}${fmtNum(ex.output_tokens)} tok`;
+                eBadge.title = tooltip;
+                eBadge.classList.remove('hidden');
+            } else {
+                eBadge.classList.add('hidden');
+            }
+        }
+    }
+
     /* ━━━ Main: Submit Query ━━━ */
     async function submitQuery(text) {
         if (isSubmitting) return;
@@ -801,6 +900,7 @@
         if ($sourcesBadges) $sourcesBadges.innerHTML='';
         if ($explanationContent) $explanationContent.innerHTML=`<p class="text-ink-400 italic">${tr('지식그래프 및 1차 사료를 탐색하고 있습니다...', 'Searching the knowledge graph and primary sources...')}</p>`;
         lastEvidences=[]; lastNarrative=null; narrativePromise=null; pgPrefetchTexts=[]; recordSources={}; currentNodes=[]; currentEdges=[]; analysisResult=null;
+        resetTokenStats();
         logSystem(`${tr('검색 시작', 'Search started')}: "${term}"`);
 
         try {
@@ -843,7 +943,7 @@
             if (detectedLang === 'ko') {
                 /* 서사 경로: graph와 동시에 별도 요청으로 계산 (해설 단계에서 재사용) */
                 narrativePromise = api('narrative', {term})
-                    .then(r => { lastNarrative = (r && ((Array.isArray(r.rows) && r.rows.length) || (r.timeline && Array.isArray(r.timeline.items) && r.timeline.items.length))) ? r : null; return lastNarrative; })
+                    .then(r => { lastNarrative = (r && Array.isArray(r.rows)) ? r : null; return lastNarrative; })
                     .catch(err => { logSystem(`⚠️ ${tr('narrative 생략', 'narrative skipped')}: ${err.message}`); return null; });
                 gd = await api('graph',{
                     term,
@@ -862,7 +962,7 @@
                 const analyzedIntentKo = analysis.analyzed_intent_ko || analysis.intent_ko || term;
                 const narrativeTerm = [analyzedIntentKo, ...analyzedKeywords].filter(Boolean).join(' ').slice(0, 180) || term;
                 narrativePromise = api('narrative', {term: narrativeTerm})
-                    .then(r => { lastNarrative = (r && ((Array.isArray(r.rows) && r.rows.length) || (r.timeline && Array.isArray(r.timeline.items) && r.timeline.items.length))) ? r : null; return lastNarrative; })
+                    .then(r => { lastNarrative = (r && Array.isArray(r.rows)) ? r : null; return lastNarrative; })
                     .catch(err => { logSystem(`⚠️ ${tr('narrative 생략', 'narrative skipped')}: ${err.message}`); return null; });
                 gd = await api('graph',{
                     term,
@@ -875,14 +975,23 @@
 
             analysisResult = analysis;
             analysisResult._clientIntent = intentResult;
+            if (analyzed && analyzed.token_usage) {
+                recordTokenUsage('analyze', analyzed.token_usage);
+            }
+            if (gd && gd.token_usage) {
+                recordTokenUsage('graph', gd.token_usage);
+            }
             if (analyzed && analyzed.intent_type) {
-                addStep('🧭', tr(`[질의 분석] 서버 의도 분류: ${analyzed.intent_type}`, `[Query analysis] Server intent: ${analyzed.intent_type}`), 'done');
+                const aTok = analyzed.token_usage ? formatStepTokens(analyzed.token_usage) : '';
+                addStep('🧭', tr(`[질의 분석] 서버 의도 분류: ${analyzed.intent_type}${aTok ? ` (${aTok})` : ''}`,
+                    `[Query analysis] Server intent: ${analyzed.intent_type}${aTok ? ` (${aTok})` : ''}`), 'done');
             }
 
             if (gd.generated_cypher) {
+                const gTok = gd.token_usage ? formatStepTokens(gd.token_usage) : '';
                 const cypherBadge = gd.cypher_executed 
-                    ? tr(`[Text-to-Cypher] 동적 쿼리 생성 및 실행 성공 (${gd.cypher_record_count || 0}건 반환)`, `[Text-to-Cypher] Query generated and run (${gd.cypher_record_count || 0} rows)`)
-                    : tr(`[Text-to-Cypher] 동적 쿼리 생성 완료`, `[Text-to-Cypher] Query generated`);
+                    ? tr(`[Text-to-Cypher] 동적 쿼리 생성 및 실행 성공 (${gd.cypher_record_count || 0}건 반환${gTok ? `, ${gTok}` : ''})`, `[Text-to-Cypher] Query generated and run (${gd.cypher_record_count || 0} rows${gTok ? `, ${gTok}` : ''})`)
+                    : tr(`[Text-to-Cypher] 동적 쿼리 생성 완료${gTok ? ` (${gTok})` : ''}`, `[Text-to-Cypher] Query generated${gTok ? ` (${gTok})` : ''}`);
                 addStep('🕸️', `${cypherBadge} — ${gd.generated_cypher}`, 'done');
                 logSystem(`[Text-to-Cypher] ${gd.generated_cypher} (${tr('매칭', 'matches')} ${gd.cypher_record_count || 0})`);
             }
@@ -939,7 +1048,8 @@
 
     /* ━━━ Re-Explain in Different Language ━━━ */
     async function reExplainWithLang(targetLang) {
-        if (!lastEvidences || lastEvidences.length === 0) {
+        const hasTerm = $input && $input.value.trim().length > 0;
+        if (!hasTerm && (!lastEvidences || lastEvidences.length === 0) && (!pgPrefetchTexts || pgPrefetchTexts.length === 0)) {
             logSystem(tr('사료가 아직 수집되지 않았습니다.', 'No sources collected yet.'));
             return;
         }
@@ -948,7 +1058,7 @@
         await generateExplanation(targetLang);
     }
 
-    /* ━━━ Generate Explanation (SSE Stream) ━━━ */
+    /* ━━━ Generate Explanation (SSE Stream with non-streaming fallback) ━━━ */
     async function generateExplanation(overrideLang) {
         const rawTerm = $input ? $input.value : '';
         const term = rawTerm.trim(); 
@@ -975,60 +1085,104 @@
                 // 서사 경로가 아직 계산 중이면 최대 20초까지 기다린 뒤 진행 (없으면 서버가 직접 계산)
                 await Promise.race([narrativePromise, new Promise(r => setTimeout(r, 20000))]);
             }
-            const fd=new FormData();
-            fd.append('term',term); fd.append('focus',focus); fd.append('lang',lang);
-            if(analysisResult?.analyzed_intent_ko) fd.append('intent_ko',analysisResult.analyzed_intent_ko);
-            if(Array.isArray(analysisResult?.search_keywords)) fd.append('keywords',JSON.stringify(analysisResult.search_keywords));
-            fd.append('evidences',JSON.stringify(lastEvidences));
-            fd.append('pg_texts',JSON.stringify(pgPrefetchTexts));
-            if(lastNarrative) fd.append('narrative',JSON.stringify(lastNarrative));
-            fd.append('stream','1');
-            if(csrfToken) { fd.append('csrf_token',csrfToken); }
+            const explainParams = {
+                term,
+                focus,
+                lang,
+                evidences: JSON.stringify(lastEvidences),
+                pg_texts: JSON.stringify(pgPrefetchTexts),
+            };
+            if (analysisResult?.analyzed_intent_ko) explainParams.intent_ko = analysisResult.analyzed_intent_ko;
+            if (Array.isArray(analysisResult?.search_keywords)) explainParams.keywords = JSON.stringify(analysisResult.search_keywords);
+            if (lastNarrative) explainParams.narrative = JSON.stringify(lastNarrative);
 
-            let res=await fetch(`${API_BASE}?ajax=explain&stream=1`,{
-                method:'POST',body:fd,credentials:'same-origin',
-                headers: csrfToken?{'X-CSRF-Token':csrfToken}:{}
-            });
-            if(res.status === 403) {
-                try { sessionStorage.removeItem('docent_csrf'); } catch (_) {}
-                csrfToken = '';
-                await ensureCsrf(true);
-                if(csrfToken) {
-                    fd.set('csrf_token', csrfToken);
-                    res=await fetch(`${API_BASE}?ajax=explain&stream=1`,{
-                        method:'POST',body:fd,credentials:'same-origin',
-                        headers: {'X-CSRF-Token':csrfToken}
-                    });
-                }
-            }
-            if(!res.ok) throw new Error(`HTTP ${res.status}`);
+            const makeStreamFormData = () => {
+                const fd = new FormData();
+                for (const k in explainParams) fd.append(k, explainParams[k]);
+                fd.append('stream', '1');
+                if (csrfToken) fd.append('csrf_token', csrfToken);
+                return fd;
+            };
 
-            const reader=res.body.getReader(), dec=new TextDecoder('utf-8');
-            let full='', buf='', completed=false;
-            while(true){
-                const{value,done}=await reader.read(); if(done) break;
-                buf+=dec.decode(value,{stream:true});
-                const lines=buf.split('\n'); buf=lines.pop();
-                for(const l of lines){
-                    const t=l.trim();
-                    if(t==='data: [DONE]') { completed=true; break; }
-                    if(t.startsWith('data: ')){
-                        try{
-                            const p=JSON.parse(t.substring(6));
-                            if(p.error) throw new Error(p.error);
-                            if(p.chunk){
-                                full+=p.chunk;
-                                if ($explanationContent) {
-                                    $explanationContent.innerHTML=renderMarkdown(full)+'<span class="typing-cursor">▌</span>';
-                                }
-                            }
-                        }catch(e){ if (!(e instanceof SyntaxError)) throw e; }
+            let full = '';
+            let explainUsage = null;
+            try {
+                let res = await fetch(`${API_BASE}?ajax=explain&stream=1`, {
+                    method: 'POST', body: makeStreamFormData(), credentials: 'same-origin',
+                    headers: csrfToken ? {'X-CSRF-Token': csrfToken} : {}
+                });
+                if (res.status === 403) {
+                    try { sessionStorage.removeItem('docent_csrf'); } catch (_) {}
+                    csrfToken = '';
+                    await ensureCsrf(true);
+                    if (csrfToken) {
+                        res = await fetch(`${API_BASE}?ajax=explain&stream=1`, {
+                            method: 'POST', body: makeStreamFormData(), credentials: 'same-origin',
+                            headers: {'X-CSRF-Token': csrfToken}
+                        });
                     }
                 }
+                if (!res.ok) {
+                    const httpErr = new Error(`HTTP ${res.status}`);
+                    httpErr.httpStatus = res.status;
+                    throw httpErr;
+                }
+
+                const reader = res.body.getReader(), dec = new TextDecoder('utf-8');
+                let buf = '', completed = false;
+                while (true) {
+                    const {value, done} = await reader.read();
+                    if (done) break;
+                    buf += dec.decode(value, {stream: true});
+                    const lines = buf.split('\n');
+                    buf = lines.pop();
+                    for (const l of lines) {
+                        const t = l.trim();
+                        if (t === 'data: [DONE]') { completed = true; break; }
+                        if (t.startsWith('data: ')) {
+                            try {
+                                const p = JSON.parse(t.substring(6));
+                                if (p.error) {
+                                    const srvErr = new Error(p.error);
+                                    srvErr.fromServer = true;
+                                    throw srvErr;
+                                }
+                                if (p.usage) {
+                                    explainUsage = p.usage;
+                                }
+                                if (p.chunk) {
+                                    full += p.chunk;
+                                    if ($explanationContent) {
+                                        $explanationContent.innerHTML = renderMarkdown(full) + '<span class="typing-cursor">▌</span>';
+                                    }
+                                }
+                            } catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+                        }
+                    }
+                }
+                if (!completed) {
+                    const cutErr = new Error(tr('응답 전송이 중단되었습니다. 다시 시도해 주세요.', 'The response was interrupted. Please try again.'));
+                    cutErr.streamInterrupted = true;
+                    throw cutErr;
+                }
+            } catch (streamErr) {
+                const canFallback = !streamErr.httpStatus && !streamErr.fromServer && (streamErr instanceof TypeError || streamErr.streamInterrupted);
+                if (!canFallback) throw streamErr;
+                logSystem(tr(`⚠️ 스트리밍 중단(${streamErr.message}) → 일반 응답 모드로 재시도`, `⚠️ Stream interrupted (${streamErr.message}) → retrying without streaming`));
+                const syncRes = await api('explain', explainParams);
+                if (!syncRes || typeof syncRes.text !== 'string' || !syncRes.text.trim()) {
+                    throw streamErr;
+                }
+                full = syncRes.text;
+                explainUsage = syncRes.token_usage || null;
             }
-            if (!completed) throw new Error(tr('응답 전송이 중단되었습니다. 다시 시도해 주세요.', 'The response was interrupted. Please try again.'));
+
+            if (explainUsage) {
+                recordTokenUsage('explain', explainUsage);
+            }
+            const eTok = explainUsage ? formatStepTokens(explainUsage) : '';
             if ($explanationContent) $explanationContent.innerHTML=renderMarkdown(full);
-            doneStep(sE,'✅',`${tr('AI 도슨트 해설 작성 완료', 'Docent commentary complete')} [${lang.toUpperCase()}]`);
+            doneStep(sE,'✅',`${tr('AI 도슨트 해설 작성 완료', 'Docent commentary complete')} [${lang.toUpperCase()}]${eTok ? ` (${eTok})` : ''}`);
             if ($reasoningTitle) $reasoningTitle.textContent=tr('✨ 도슨트 해설 완료', '✨ Commentary complete');
             if ($explainBtn) $explainBtn.classList.remove('hidden');
             logSystem(`${tr('해설 완료', 'Commentary complete')} [${lang.toUpperCase()}]`);
