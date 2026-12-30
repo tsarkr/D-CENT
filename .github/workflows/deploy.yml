@@ -73,6 +73,7 @@ jobs:
           cp docent.php composer.json composer.lock dist/
           cp docent.html dist/index.html
           sed -i "s/?v=dev/?v=${GITHUB_SHA::7}/g" dist/index.html  # 배포마다 정적 파일 캐시 무효화
+          cp dist/index.html dist/docent.html
           cp -R includes static vendor dist/
           # The JSON data files travel with includes/; fail the deployment if one is missing from the bundle.
           for f in includes/*.json; do test -f "dist/$f" || { echo "::error::missing $f in bundle"; exit 1; }; done

@@ -165,10 +165,14 @@ if (isset($_GET['ajax'])) {
 $token = !empty($_SESSION['docent_csrf']) ? $_SESSION['docent_csrf'] : docent_generate_csrf_token();
 $_SESSION['docent_csrf'] = $token;
 $csrf_token = htmlspecialchars($token, ENT_QUOTES, 'UTF-8');
-$html_file = file_exists(__DIR__ . '/docent.html') ? __DIR__ . '/docent.html' : __DIR__ . '/index.html';
+$html_file = file_exists(__DIR__ . '/index.html') && !str_contains((string)@file_get_contents(__DIR__ . '/index.html'), 'docent-frame')
+    ? __DIR__ . '/index.html'
+    : (file_exists(__DIR__ . '/docent.html') ? __DIR__ . '/docent.html' : __DIR__ . '/index.html');
 
 if (file_exists($html_file)) {
-    $html = file_get_contents($html_file);
+    $html = (string)file_get_contents($html_file);
+    $asset_ver = (string)max((int)@filemtime(__DIR__ . '/static/docent.js'), (int)@filemtime(__DIR__ . '/static/docent.css'), 1);
+    $html = str_replace('?v=dev', '?v=' . $asset_ver, $html);
     echo str_replace(
         '<head>',
         "<head>\n    <script>window.__PRELOADED_CSRF__ = '{$csrf_token}';</script>",

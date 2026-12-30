@@ -148,6 +148,7 @@
     let narrativePromise = null;     // graph와 동시에 시작한 서사 경로 요청
     let pgPrefetchTexts = [];
     let recordSources = {};          // "<table>-<rowid>" -> identifier in the source database
+    let incidentSources = {};        // "<incident title>" -> "raw_event_info-<rowid>"
     let recordDetailCache = {};      // "<table>-<rowid>" -> cached node_detail response
     let currentExplainLang = 'ko';
     let currentNodes = [];
@@ -456,7 +457,9 @@
         if (citeModalClose) citeModalClose.addEventListener('click', closeRecordCitationModal);
         if (citeModal) {
             citeModal.addEventListener('click', e => {
-                if (e.target === citeModal) closeRecordCitationModal();
+                if (e.target === citeModal || (e.target && e.target.id === 'record-cite-modal-backdrop')) {
+                    closeRecordCitationModal();
+                }
             });
         }
         document.addEventListener('keydown', e => {
@@ -654,29 +657,78 @@
         zh: { raw_event_info: '事件记录', raw_bibliography: '书目信息', raw_source_info: '史料出处', raw_detail_place: '详细地点', tip: '点击查看原始史料与TEI注释' }
     };
 
-    // Show a cited record key ("raw_source_info-14880") as a clickable badge with its official
-    // identifier in the March First Movement Database; clicking opens the full record & TEI viewer.
+    function escapeRegex(s) {
+        return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    // Show cited records ("raw_source_info-14880", direct archive IDs like "16G_0473", or parenthetical
+    // incident titles) as green clickable badges; clicking opens the full record & TEI viewer modal.
     function labelRecordCitations(html) {
         const activeLang = (typeof currentExplainLang === 'string' && RECORD_LABELS_I18N[currentExplainLang]) ? currentExplainLang : null;
-        return String(html).replace(/(<[^>]+>)|\b(raw_(?:event_info|bibliography|source_info|detail_place))-(\d+)\b/g, (whole, tag, table, rowid) => {
-            if (tag) return tag;
-            const key = `${table}-${rowid}`;
+        const dict = activeLang ? RECORD_LABELS_I18N[activeLang] : null;
+        const tipPrefix = dict ? dict.tip : tr('클릭하여 원천 사료 및 TEI 주석 보기', 'Click to view archival record & TEI annotations');
+
+        const makeBadge = (key, customText) => {
+            const dash = key.lastIndexOf('-');
+            const table = dash > 0 ? key.slice(0, dash) : key;
+            const rowid = dash > 0 ? key.slice(dash + 1) : '';
             const sid = recordSources[key];
-            const dict = activeLang ? RECORD_LABELS_I18N[activeLang] : null;
             const label = dict ? (dict[table] || table) : (RECORD_LABELS[table] ? tr(...RECORD_LABELS[table]) : table);
-            const tipPrefix = dict ? dict.tip : tr('클릭하여 원천 사료 및 TEI 주석 보기', 'Click to view archival record & TEI annotations');
-            const displayId = sid ? sid : `#${rowid}`;
-            return `<a href="#record-${escapeHtml(key)}" class="record-cite" title="${escapeHtml(tipPrefix)} (${escapeHtml(key)})">📄 ${escapeHtml(label)} ${escapeHtml(displayId)}</a>`;
-        });
+            const text = customText || `${label} ${sid ? sid : ('#' + rowid)}`;
+            return `<a href="#record-${escapeHtml(key)}" class="record-cite" title="${escapeHtml(tipPrefix)} (${escapeHtml(key)})">📄 ${escapeHtml(text)}</a>`;
+        };
+
+        // 1) Internal record keys ("raw_source_info-14880"), restoring any underscore emphasis first.
+        let out = String(html)
+            .replace(/\braw<em>([a-z_]+)<\/em>([a-z_]*-\d+)\b/gi, 'raw_$1_$2')
+            .replace(/(<a\b[^>]*>[\s\S]*?<\/a>|<[^>]+>)|\b(raw_[a-z_]+)-(\d+)\b/gi, (whole, tag, table, rowid) => {
+                if (tag) return tag;
+                return makeBadge(`${table.toLowerCase()}-${rowid}`);
+            });
+
+        // 2) Direct official archive IDs from retrieved records (e.g. "16G_0473", "Source record 16G_0473").
+        const sidToKey = {};
+        for (const k in recordSources) {
+            const sid = String(recordSources[k] || '').trim();
+            if (sid.length >= 5 && /[0-9]/.test(sid) && /[A-Za-z_]/.test(sid) && !sidToKey[sid]) {
+                sidToKey[sid] = k;
+            }
+        }
+        const sids = Object.keys(sidToKey).sort((a, b) => b.length - a.length);
+        if (sids.length > 0) {
+            const labelPrefixes = '사건정보|서지정보|출처정보|세부장소|Event record|Bibliography|Source record|Place detail|事件情報|書誌情報|出典情報|詳細場所|事件记录|书目信息|史料出处|详细地点';
+            const sidRe = new RegExp(`(<a\\b[^>]*>[\\s\\S]*?<\\/a>|<[^>]+>)|(^|[^A-Za-z0-9_#-])(?:(?:${labelPrefixes})\\s+)?(${sids.map(escapeRegex).join('|')})(?![A-Za-z0-9_-])`, 'g');
+            out = out.replace(sidRe, (whole, tag, pre, sid) => {
+                if (tag) return tag;
+                return pre + makeBadge(sidToKey[sid]);
+            });
+        }
+
+        // 3) Parenthetical incident-name citations ("... (3월 5일 평남 평양부 숭덕학교 휴교)").
+        const incMap = (typeof incidentSources === 'object' && incidentSources) ? incidentSources : null;
+        const incNames = incMap ? Object.keys(incMap).filter(n => n.length >= 6).sort((a, b) => b.length - a.length) : [];
+        if (incNames.length > 0) {
+            const incRe = new RegExp(`(<a\\b[^>]*>[\\s\\S]*?<\\/a>|<[^>]+>)|(['"‘’“”「」]?)(${incNames.map(escapeRegex).join('|')})(['"‘’“”「」]?)`, 'g');
+            out = out.replace(/\(([^()]{6,300})\)/g, (parenWhole, inner) => {
+                const replaced = inner.replace(incRe, (m, tag, q1, name, q2) => {
+                    if (tag) return tag;
+                    return makeBadge(incMap[name], name);
+                });
+                return `(${replaced})`;
+            });
+        }
+
+        return out;
     }
 
     // The model sometimes copies the evidence tags into its answer as citations
-    // (<SOURCE_EVIDENCE id="raw_source_info-12" .../>, <SOURCE_EVIDENCE id="g_3">incident</SOURCE_EVIDENCE>).
+    // (<SOURCE_EVIDENCE id="raw_source_info-12" .../>, <raw_source_info-13>, <SOURCE_EVIDENCE id="g_3">incident</SOURCE_EVIDENCE>).
     // Keep what they cite: the record key, else the incident name; drop block labels (g_3, graphrag_1).
     function normalizeEvidenceTags(text) {
         const s = String(text);
-        if (!/SOURCE_EVIDENCE|(?:^|[^A-Za-z0-9_])(?:g|graphrag)_\d+/i.test(s)) return s;
+        if (!/SOURCE_EVIDENCE|<(?:raw_[a-z_]+-\d+)>|(?:^|[^A-Za-z0-9_])(?:g|graphrag)_\d+/i.test(s)) return s;
         return s
+            .replace(/<(raw_[a-z_]+-\d+)>/gi, '($1)')
             .replace(/<SOURCE_EVIDENCE\b([^<>]*?)\/?>(?:([^<>]{1,200})<\/SOURCE_EVIDENCE>)?/gi, (whole, attrs, inner) => {
                 const id = ((attrs || '').match(/\bid\s*=\s*"?([^"\s>\/]+)/) || [])[1] || '';
                 if (/^raw_/i.test(id)) return id;
@@ -936,7 +988,7 @@
         if ($reasoningSteps) $reasoningSteps.innerHTML=''; 
         if ($sourcesBadges) $sourcesBadges.innerHTML='';
         if ($explanationContent) $explanationContent.innerHTML=`<p class="text-ink-400 italic">${tr('지식그래프 및 1차 사료를 탐색하고 있습니다...', 'Searching the knowledge graph and primary sources...')}</p>`;
-        lastEvidences=[]; lastNarrative=null; narrativePromise=null; pgPrefetchTexts=[]; recordSources={}; recordDetailCache={}; currentNodes=[]; currentEdges=[]; analysisResult=null;
+        lastEvidences=[]; lastNarrative=null; narrativePromise=null; pgPrefetchTexts=[]; recordSources={}; incidentSources={}; recordDetailCache={}; currentNodes=[]; currentEdges=[]; analysisResult=null;
         resetTokenStats();
         logSystem(`${tr('검색 시작', 'Search started')}: "${term}"`);
 
@@ -1055,7 +1107,13 @@
             if (pn.length>0 || (gd.record_refs||[]).length>0) {
                 const s3=addStep('📚', tr('PostgreSQL 사료 원문 연동 중...', 'Loading source texts from PostgreSQL...'));
                 const rows = await api('pg_prefetch',{names:JSON.stringify(pn), refs:JSON.stringify(gd.record_refs||[])});
-                rows.forEach(r=>{ if(r&&r.source_id) recordSources[`${r.table}-${r.rowid}`]=r.source_id; });
+                rows.forEach(r=>{
+                    if(!r) return;
+                    if(r.source_id) recordSources[`${r.table}-${r.rowid}`]=r.source_id;
+                    if(r.table==='raw_event_info'&&r.snippets&&r.snippets['사건명']&&String(r.snippets['사건명']).trim().length>=6) {
+                        incidentSources[String(r.snippets['사건명']).trim()]=`raw_event_info-${r.rowid}`;
+                    }
+                });
                 pgPrefetchTexts=rows.map(r=>{let s=[];for(let k in r.snippets){if(r.snippets[k])s.push(`${k}: ${r.snippets[k]}`);}return`[${r.schema}.${r.table}] node=${r.node_id} rowid=${r.rowid} :: ${s.join('; ')}`;});
                 // The server looks up at most 25 record IDs, then fills the rest by name search (handle_action_pg_prefetch).
                 const refCount = (gd.record_refs || []).length;
@@ -1187,6 +1245,9 @@
                                 if (p.sources && typeof p.sources === 'object') {
                                     Object.assign(recordSources, p.sources);
                                 }
+                                if (p.incidents && typeof p.incidents === 'object') {
+                                    Object.assign(incidentSources, p.incidents);
+                                }
                                 if (p.usage) {
                                     explainUsage = p.usage;
                                 }
@@ -1217,6 +1278,9 @@
                 explainUsage = syncRes.token_usage || null;
                 if (syncRes.record_sources && typeof syncRes.record_sources === 'object') {
                     Object.assign(recordSources, syncRes.record_sources);
+                }
+                if (syncRes.incident_sources && typeof syncRes.incident_sources === 'object') {
+                    Object.assign(incidentSources, syncRes.incident_sources);
                 }
             }
 

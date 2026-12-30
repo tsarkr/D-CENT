@@ -678,13 +678,19 @@ function docent_graph_record_keys(string $graph_block): array {
     return array_values(array_unique($m[0]));
 }
 
-/** Map internal "<table>-<rowid>" keys in assembled evidence to official archive source IDs. */
+/**
+ * Map internal "<table>-<rowid>" keys anywhere in assembled evidence (both [Graph facts] and
+ * <SOURCE_EVIDENCE>) to official archive source IDs, and map incident titles to event record keys.
+ *
+ * @return array ['sources' => array<string,string>, 'incidents' => array<string,string>]
+ */
 function docent_context_source_ids(string $context_str): array {
-    if ($context_str === '' || !preg_match_all('/<SOURCE_EVIDENCE\s+id="(raw_[a-z_]+)-(\d+)">/', $context_str, $m, PREG_SET_ORDER)) {
-        return [];
+    $empty = ['sources' => [], 'incidents' => []];
+    if ($context_str === '' || !preg_match_all('/\b(raw_[a-z_]+)-(\d+)\b/', $context_str, $m, PREG_SET_ORDER)) {
+        return $empty;
     }
     $pdo = get_pg();
-    if (!$pdo) return [];
+    if (!$pdo) return $empty;
     $by_table = [];
     foreach ($m as $hit) {
         $tbl = $hit[1];
@@ -693,22 +699,29 @@ function docent_context_source_ids(string $context_str): array {
             $by_table[$tbl][$rid] = true;
         }
     }
-    $map = [];
+    $sources = [];
+    $incidents = [];
     foreach ($by_table as $tbl => $rids) {
         $col = DOCENT_SOURCE_ID_COLUMNS[$tbl];
         $placeholders = implode(',', array_fill(0, count($rids), '?'));
+        $extra_col = $tbl === 'raw_event_info' ? ', "사건명" AS title' : '';
         try {
-            $stmt = $pdo->prepare("SELECT rowid, \"{$col}\" AS sid FROM \"{$tbl}\" WHERE rowid IN ({$placeholders})");
+            $stmt = $pdo->prepare("SELECT rowid, \"{$col}\" AS sid{$extra_col} FROM \"{$tbl}\" WHERE rowid IN ({$placeholders})");
             $stmt->execute(array_keys($rids));
             foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $key = "{$tbl}-{$row['rowid']}";
                 $sid = trim((string)($row['sid'] ?? ''));
-                if ($sid !== '') $map["{$tbl}-{$row['rowid']}"] = $sid;
+                if ($sid !== '') $sources[$key] = $sid;
+                if ($tbl === 'raw_event_info') {
+                    $title = trim((string)($row['title'] ?? ''));
+                    if (mb_strlen($title) >= 6) $incidents[$title] = $key;
+                }
             }
         } catch (\Throwable $e) {
             error_log("source_id map lookup failed for {$tbl}: " . $e->getMessage());
         }
     }
-    return $map;
+    return ['sources' => $sources, 'incidents' => $incidents];
 }
 
 /**
@@ -1642,11 +1655,13 @@ function handle_action_explain() {
     $prompt_chars += mb_strlen($sys_prompt . $prompts['user']);
     $llm_calls++;
 
-    $source_id_map = !$eval_mode ? docent_context_source_ids($context_str) : [];
+    $cite_meta = !$eval_mode ? docent_context_source_ids($context_str) : ['sources' => [], 'incidents' => []];
+    $source_id_map = $cite_meta['sources'];
+    $incident_id_map = $cite_meta['incidents'];
 
     if ($is_stream) {
-        if (!empty($source_id_map)) {
-            echo "data: " . json_encode(["sources" => $source_id_map], JSON_UNESCAPED_UNICODE) . "\n\n";
+        if (!empty($source_id_map) || !empty($incident_id_map)) {
+            echo "data: " . json_encode(["sources" => $source_id_map, "incidents" => $incident_id_map], JSON_UNESCAPED_UNICODE) . "\n\n";
             if (ob_get_level()) ob_flush();
             flush();
             $last_sse_flush = microtime(true);
@@ -1667,8 +1682,9 @@ function handle_action_explain() {
     $t_gen = microtime(true);
     $res = call_llm($messages, false, $gen_max_tokens, $gen_temperature ?? 0.1, $gen_top_p ?? 0.85, 180);
     $out = ["text" => $res, "token_usage" => docent_get_token_usage()];
-    if (!$eval_mode && !empty($source_id_map)) {
+    if (!$eval_mode && (!empty($source_id_map) || !empty($incident_id_map))) {
         $out["record_sources"] = $source_id_map;
+        $out["incident_sources"] = $incident_id_map;
     }
     if ($eval_mode) {
         $out += [
