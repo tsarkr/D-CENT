@@ -111,13 +111,30 @@ a.tei-linked { color: inherit; text-decoration: none; border-bottom-style: solid
 a.tei-linked:hover { background: rgba(37, 99, 235, 0.22); }
 .tei-legend span { margin-right: 4px; }
 
-/* A cited record, shown with its identifier in the March First Movement Database */
+/* Clickable cited record badge, opening the archival record & TEI viewer modal */
 .record-cite {
-    display: inline-block;
-    padding: 0 0.35em;
-    border-radius: 0.25em;
-    background: rgba(16, 185, 129, 0.12);
-    font-size: 0.85em;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.22em;
+    padding: 0.05em 0.45em;
+    border-radius: 0.35em;
+    background: rgba(16, 185, 129, 0.11);
+    border: 1px solid rgba(16, 185, 129, 0.32);
+    color: #065f46;
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    font-size: 0.82em;
+    font-weight: 500;
+    line-height: 1.45;
+    text-decoration: none !important;
     white-space: nowrap;
-    cursor: help;
+    cursor: pointer;
+    transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
+}
+.record-cite:hover {
+    background: rgba(16, 185, 129, 0.22);
+    border-color: rgba(5, 150, 105, 0.55);
+    color: #064e3b;
+}
+.record-cite:active {
+    transform: scale(0.98);
 }

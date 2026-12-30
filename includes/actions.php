@@ -678,6 +678,39 @@ function docent_graph_record_keys(string $graph_block): array {
     return array_values(array_unique($m[0]));
 }
 
+/** Map internal "<table>-<rowid>" keys in assembled evidence to official archive source IDs. */
+function docent_context_source_ids(string $context_str): array {
+    if ($context_str === '' || !preg_match_all('/<SOURCE_EVIDENCE\s+id="(raw_[a-z_]+)-(\d+)">/', $context_str, $m, PREG_SET_ORDER)) {
+        return [];
+    }
+    $pdo = get_pg();
+    if (!$pdo) return [];
+    $by_table = [];
+    foreach ($m as $hit) {
+        $tbl = $hit[1];
+        $rid = (int)$hit[2];
+        if (isset(DOCENT_SOURCE_ID_COLUMNS[$tbl]) && $rid > 0) {
+            $by_table[$tbl][$rid] = true;
+        }
+    }
+    $map = [];
+    foreach ($by_table as $tbl => $rids) {
+        $col = DOCENT_SOURCE_ID_COLUMNS[$tbl];
+        $placeholders = implode(',', array_fill(0, count($rids), '?'));
+        try {
+            $stmt = $pdo->prepare("SELECT rowid, \"{$col}\" AS sid FROM \"{$tbl}\" WHERE rowid IN ({$placeholders})");
+            $stmt->execute(array_keys($rids));
+            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+                $sid = trim((string)($row['sid'] ?? ''));
+                if ($sid !== '') $map["{$tbl}-{$row['rowid']}"] = $sid;
+            }
+        } catch (\Throwable $e) {
+            error_log("source_id map lookup failed for {$tbl}: " . $e->getMessage());
+        }
+    }
+    return $map;
+}
+
 /**
  * [Action] 서사 경로만 따로 계산합니다. 클라이언트가 graph와 동시에 호출하고,
  * explain 요청에 결과를 넘겨 해설 단계의 그래프 재조회를 없앱니다.
@@ -1609,7 +1642,15 @@ function handle_action_explain() {
     $prompt_chars += mb_strlen($sys_prompt . $prompts['user']);
     $llm_calls++;
 
+    $source_id_map = !$eval_mode ? docent_context_source_ids($context_str) : [];
+
     if ($is_stream) {
+        if (!empty($source_id_map)) {
+            echo "data: " . json_encode(["sources" => $source_id_map], JSON_UNESCAPED_UNICODE) . "\n\n";
+            if (ob_get_level()) ob_flush();
+            flush();
+            $last_sse_flush = microtime(true);
+        }
         stream_llm($messages, function($chunk) use (&$last_sse_flush) {
             echo "data: " . json_encode(["chunk" => $chunk], JSON_UNESCAPED_UNICODE) . "\n\n";
             if (ob_get_level()) ob_flush();
@@ -1626,6 +1667,9 @@ function handle_action_explain() {
     $t_gen = microtime(true);
     $res = call_llm($messages, false, $gen_max_tokens, $gen_temperature ?? 0.1, $gen_top_p ?? 0.85, 180);
     $out = ["text" => $res, "token_usage" => docent_get_token_usage()];
+    if (!$eval_mode && !empty($source_id_map)) {
+        $out["record_sources"] = $source_id_map;
+    }
     if ($eval_mode) {
         $out += [
             "context" => $context_str,

@@ -148,6 +148,8 @@
     let narrativePromise = null;     // graph와 동시에 시작한 서사 경로 요청
     let pgPrefetchTexts = [];
     let recordSources = {};          // "<table>-<rowid>" -> identifier in the source database
+    let recordDetailCache = {};      // "<table>-<rowid>" -> cached node_detail response
+    let currentExplainLang = 'ko';
     let currentNodes = [];
     let currentEdges = [];
     let analysisResult = null;
@@ -439,6 +441,29 @@
             $input.addEventListener('keydown', e => { if (e.key === 'Enter') submitQuery(); });
             $input.addEventListener('input', updateInputLanguageBadge);
         }
+        if ($explanationContent) {
+            $explanationContent.addEventListener('click', e => {
+                const cite = e.target && e.target.closest ? e.target.closest('.record-cite') : null;
+                if (!cite) return;
+                e.preventDefault();
+                const href = cite.getAttribute('href') || '';
+                const m = href.match(/^#record-(raw_[a-z_]+)-(\d+)$/);
+                if (m) openRecordCitationModal(m[1], m[2]);
+            });
+        }
+        const citeModal = $('record-cite-modal');
+        const citeModalClose = $('record-cite-modal-close');
+        if (citeModalClose) citeModalClose.addEventListener('click', closeRecordCitationModal);
+        if (citeModal) {
+            citeModal.addEventListener('click', e => {
+                if (e.target === citeModal) closeRecordCitationModal();
+            });
+        }
+        document.addEventListener('keydown', e => {
+            if (e.key === 'Escape' && citeModal && !citeModal.classList.contains('hidden')) {
+                closeRecordCitationModal();
+            }
+        });
     }
 
     /* ━━━ Multilingual UI Language Switcher ━━━ */
@@ -622,15 +647,26 @@
     }
 
     const RECORD_LABELS = {raw_event_info:['사건정보','Event record'], raw_bibliography:['서지정보','Bibliography'], raw_source_info:['출처정보','Source record'], raw_detail_place:['세부장소','Place detail']};
+    const RECORD_LABELS_I18N = {
+        ko: { raw_event_info: '사건정보', raw_bibliography: '서지정보', raw_source_info: '출처정보', raw_detail_place: '세부장소', tip: '클릭하여 원천 사료 및 TEI 주석 보기' },
+        en: { raw_event_info: 'Event record', raw_bibliography: 'Bibliography', raw_source_info: 'Source record', raw_detail_place: 'Place detail', tip: 'Click to view archival record & TEI annotations' },
+        ja: { raw_event_info: '事件情報', raw_bibliography: '書誌情報', raw_source_info: '出典情報', raw_detail_place: '詳細場所', tip: 'クリックして一次史料・TEI注釈を表示' },
+        zh: { raw_event_info: '事件记录', raw_bibliography: '书目信息', raw_source_info: '史料出处', raw_detail_place: '详细地点', tip: '点击查看原始史料与TEI注释' }
+    };
 
-    // Show a cited record key ("raw_source_info-14880") with the identifier of the record in the
-    // March First Movement Database, which a reader can look up; the internal key stays in the tooltip.
+    // Show a cited record key ("raw_source_info-14880") as a clickable badge with its official
+    // identifier in the March First Movement Database; clicking opens the full record & TEI viewer.
     function labelRecordCitations(html) {
-        return String(html).replace(/\b(raw_[a-z_]+?)-(\d+)\b/g, (whole, table, rowid) => {
-            const sid = recordSources[`${table}-${rowid}`];
-            if (!sid) return whole;
-            const label = RECORD_LABELS[table] ? tr(...RECORD_LABELS[table]) : table;
-            return `<span class="record-cite" title="${escapeHtml(whole)}">${escapeHtml(label)} ${escapeHtml(sid)}</span>`;
+        const activeLang = (typeof currentExplainLang === 'string' && RECORD_LABELS_I18N[currentExplainLang]) ? currentExplainLang : null;
+        return String(html).replace(/(<[^>]+>)|\b(raw_(?:event_info|bibliography|source_info|detail_place))-(\d+)\b/g, (whole, tag, table, rowid) => {
+            if (tag) return tag;
+            const key = `${table}-${rowid}`;
+            const sid = recordSources[key];
+            const dict = activeLang ? RECORD_LABELS_I18N[activeLang] : null;
+            const label = dict ? (dict[table] || table) : (RECORD_LABELS[table] ? tr(...RECORD_LABELS[table]) : table);
+            const tipPrefix = dict ? dict.tip : tr('클릭하여 원천 사료 및 TEI 주석 보기', 'Click to view archival record & TEI annotations');
+            const displayId = sid ? sid : `#${rowid}`;
+            return `<a href="#record-${escapeHtml(key)}" class="record-cite" title="${escapeHtml(tipPrefix)} (${escapeHtml(key)})">📄 ${escapeHtml(label)} ${escapeHtml(displayId)}</a>`;
         });
     }
 
@@ -763,6 +799,7 @@
 
     /* ━━━ Update Docent Explanation Language Badge ━━━ */
     function updateExplainLangBadge(lang) {
+        if (lang) currentExplainLang = lang;
         const badge = $('current-explain-lang-badge');
         if (!badge) return;
         const labels = {
@@ -899,7 +936,7 @@
         if ($reasoningSteps) $reasoningSteps.innerHTML=''; 
         if ($sourcesBadges) $sourcesBadges.innerHTML='';
         if ($explanationContent) $explanationContent.innerHTML=`<p class="text-ink-400 italic">${tr('지식그래프 및 1차 사료를 탐색하고 있습니다...', 'Searching the knowledge graph and primary sources...')}</p>`;
-        lastEvidences=[]; lastNarrative=null; narrativePromise=null; pgPrefetchTexts=[]; recordSources={}; currentNodes=[]; currentEdges=[]; analysisResult=null;
+        lastEvidences=[]; lastNarrative=null; narrativePromise=null; pgPrefetchTexts=[]; recordSources={}; recordDetailCache={}; currentNodes=[]; currentEdges=[]; analysisResult=null;
         resetTokenStats();
         logSystem(`${tr('검색 시작', 'Search started')}: "${term}"`);
 
@@ -1147,6 +1184,9 @@
                                     srvErr.fromServer = true;
                                     throw srvErr;
                                 }
+                                if (p.sources && typeof p.sources === 'object') {
+                                    Object.assign(recordSources, p.sources);
+                                }
                                 if (p.usage) {
                                     explainUsage = p.usage;
                                 }
@@ -1175,6 +1215,9 @@
                 }
                 full = syncRes.text;
                 explainUsage = syncRes.token_usage || null;
+                if (syncRes.record_sources && typeof syncRes.record_sources === 'object') {
+                    Object.assign(recordSources, syncRes.record_sources);
+                }
             }
 
             if (explainUsage) {
@@ -1333,6 +1376,97 @@
                 box.innerHTML=rh;
             } else { box.innerHTML=`<div class="text-xs text-ink-300">${tr('원천 DB에 직접 대응 데이터 없음.', 'No matching record in the source database.')}</div>`; }
         } catch(e){ box.innerHTML=`<div class="text-xs text-ink-300">${tr('조회 생략', 'Lookup skipped')}: ${escapeHtml(e.message)}</div>`; }
+    }
+
+    const ARCHIVE_TRUSTED_HOSTS = ['search.i815.or.kr', 'hgis.history.go.kr', 'db.history.go.kr'];
+
+    function archiveSafeUrl(raw) {
+        try {
+            const u = new URL(String(raw || '').trim());
+            return (u.protocol === 'https:' || u.protocol === 'http:') && ARCHIVE_TRUSTED_HOSTS.includes(u.hostname) ? u.href : '';
+        } catch (_) { return ''; }
+    }
+
+    function formatRecordColumnValue(val) {
+        const str = String(val ?? '');
+        const url = /^https?:\/\/\S+$/i.test(str.trim()) ? archiveSafeUrl(str) : '';
+        if (url) {
+            return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" class="text-taegeuk-blue hover:underline break-all">${escapeHtml(url)} ↗</a>`;
+        }
+        return escapeHtml(str);
+    }
+
+    function closeRecordCitationModal() {
+        const modal = $('record-cite-modal');
+        if (modal) modal.classList.add('hidden');
+    }
+
+    async function openRecordCitationModal(table, rowid) {
+        const modal = $('record-cite-modal');
+        const titleEl = $('record-cite-modal-title');
+        const keyEl = $('record-cite-modal-key');
+        const bodyEl = $('record-cite-modal-body');
+        if (!modal || !bodyEl) return;
+
+        const key = `${table}-${rowid}`;
+        const dict = RECORD_LABELS_I18N[currentExplainLang] || (stepKo ? RECORD_LABELS_I18N.ko : RECORD_LABELS_I18N.en);
+        const typeLabel = dict[table] || (RECORD_LABELS[table] ? tr(...RECORD_LABELS[table]) : table);
+        const knownSid = recordSources[key] || '';
+
+        if (titleEl) titleEl.textContent = knownSid ? `${typeLabel} ${knownSid}` : `${typeLabel} #${rowid}`;
+        if (keyEl) keyEl.textContent = `${table} #${rowid}`;
+        bodyEl.innerHTML = `<div class="flex items-center gap-2 text-xs text-ink-400 py-6 justify-center"><span class="w-4 h-4 border-2 border-ink-300 border-t-transparent rounded-full animate-spin"></span>${tr('원천 사료 원문 및 TEI 주석을 불러오는 중...', 'Loading archival record and TEI annotations...')}</div>`;
+        modal.classList.remove('hidden');
+
+        try {
+            let d = recordDetailCache[key];
+            if (!d) {
+                d = await api('node_detail', {
+                    table,
+                    rowid,
+                    raw_id: key,
+                    label: '',
+                    aliases: '[]'
+                });
+                if (d && d.found) recordDetailCache[key] = d;
+            }
+            if (d && d.found && d.columns && Object.keys(d.columns).length) {
+                if (d.source_id && !recordSources[key]) {
+                    recordSources[key] = d.source_id;
+                    if ($explanationContent) {
+                        $explanationContent.querySelectorAll(`a.record-cite[href="#record-${key}"]`).forEach(el => {
+                            el.textContent = `📄 ${typeLabel} ${d.source_id}`;
+                        });
+                    }
+                }
+                const finalSid = d.source_id || recordSources[key] || `#${d.rowid}`;
+                if (titleEl) titleEl.textContent = `${typeLabel} ${finalSid}`;
+                if (keyEl) keyEl.textContent = `${d.table} #${d.rowid}`;
+
+                let html = '';
+                if (d.tei) {
+                    const teiHtml = renderTeiHtml(d.tei);
+                    if (teiHtml) {
+                        html += `<details class="border border-ink-100 rounded-xl overflow-hidden" open><summary class="px-3.5 py-2 bg-ink-50 text-xs text-taegeuk-blue cursor-pointer font-semibold select-none">📜 ${tr('TEI 주석 원문 (한자 독음 · 개체 태깅)', 'TEI Annotated Text (Hanja readings & entities)')}</summary><div class="p-3.5 bg-white overflow-auto max-h-[280px]">${teiHtml}</div></details>`;
+                    }
+                }
+                html += `<div class="border border-ink-100 rounded-xl overflow-hidden"><div class="px-3.5 py-2 bg-ink-50 text-xs font-semibold text-ink-600 border-b border-ink-100">🗂️ ${tr('원천 데이터베이스 필드', 'Archival Database Fields')}</div><div class="p-3.5 overflow-x-auto"><table class="w-full text-xs">`;
+                for (const col in d.columns) {
+                    const v = d.columns[col];
+                    if (v == null || v === '') continue;
+                    html += `<tr class="border-b border-ink-50 last:border-b-0"><td class="py-1.5 pr-3 text-ink-400 font-medium whitespace-nowrap align-top">${escapeHtml(col)}</td><td class="py-1.5 text-ink-700 break-all" style="white-space:pre-wrap">${formatRecordColumnValue(v)}</td></tr>`;
+                }
+                html += `</table></div></div>`;
+                if (d.tei) {
+                    html += `<details class="border border-ink-100 rounded-xl overflow-hidden"><summary class="px-3.5 py-2 bg-ink-50 text-xs text-ink-500 cursor-pointer font-medium select-none">🧾 ${tr('TEI P5 XML 소스 보기', 'View TEI P5 XML source')}</summary><pre class="p-3.5 text-xs bg-ink-50/50 overflow-auto max-h-[200px] font-mono text-ink-600" style="white-space:pre-wrap">${escapeHtml(d.tei)}</pre></details>`;
+                }
+                bodyEl.innerHTML = html;
+            } else {
+                bodyEl.innerHTML = `<div class="text-xs text-ink-400 py-4 text-center">${tr('해당 사료 레코드를 찾을 수 없습니다.', 'Could not find the cited record in the database.')}</div>`;
+            }
+        } catch (err) {
+            bodyEl.innerHTML = `<div class="bg-red-50 border border-red-200 rounded-lg p-3 text-xs text-red-700">${escapeHtml(err.message)}</div>`;
+        }
     }
 
     /* ━━━ Initialization ━━━ */
