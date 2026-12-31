@@ -294,6 +294,38 @@ class PipelineSafety(unittest.TestCase):
         from pipeline.config import get_pg_connection
         self.assertIs(authority.get_pg_connection, get_pg_connection)
 
+    def test_authority_entry_urls_homonyms_and_hanja_guard(self):
+        xml = (
+            "<response><total_count>3</total_count><page_count>1</page_count>"
+            "<item><id>788</id><name>유중무</name><nameHanja>柳重武</nameHanja><aliases></aliases></item>"
+            "<item><name>김영호</name><nameHanja>金永浩</nameHanja><aliases>마일룡(馬一龍), 자 : 경숙(敬淑)</aliases></item>"
+            "<item><name>김영호</name><nameHanja>金榮鎬</nameHanja><aliases></aliases></item>"
+            "</response>"
+        )
+        total, pages, items = authority.parse_i815_items(xml)
+        self.assertEqual((total, pages, len(items)), (3, 1, 3))
+        self.assertEqual(items[0]['url'], 'https://search.i815.or.kr/dictionary/detail.do?id=788')
+        self.assertEqual(items[0]['name_hanja'], '柳重武')  # NFKC normalized from 柳重武
+        self.assertEqual(items[1]['url'], '')  # no synthesized main.do?searchKeyword= fallback
+
+        smap = authority.build_search_map(items)
+        self.assertEqual(len(smap['유중무']), 1)
+        self.assertEqual(len(smap['김영호']), 2)  # homonyms are never collapsed into 1
+        self.assertEqual(len(smap['마일룡']), 1)
+        self.assertNotIn('자', smap)
+
+        # Compatibility Hanja (柳重武) matches standard Hanja (柳重武), whereas homophonous place Hanja (柳洞面 vs 兪東勉) is rejected.
+        person_tei = '<p><term><ruby><rb xml:lang="ko-Hani">柳重武</rb><rt xml:lang="ko-Hang">유중무</rt></ruby></term></p>'
+        linked = authority.wrap_name_in_tei(person_tei, '유중무', items[0]['url'], name_hanja='柳重武')
+        self.assertIn(f'<persName ref="{items[0]["url"]}"><term><ruby>', linked)
+
+        place_tei = '<p><term><ruby><rb xml:lang="ko-Hani">柳洞面</rb><rt xml:lang="ko-Hang">유동면</rt></ruby></term></p>'
+        unlinked = authority.wrap_name_in_tei(place_tei, '유동면', 'https://search.i815.or.kr/dictionary/detail.do?id=99', name_hanja='兪東勉')
+        self.assertEqual(unlinked, place_tei)
+
+        inside_place = '<p><placeName>유동면</placeName></p>'
+        self.assertEqual(authority.wrap_name_in_tei(inside_place, '유동면', 'https://search.i815.or.kr/dictionary/detail.do?id=99'), inside_place)
+
 
 class CheckpointSafety(unittest.TestCase):
     def test_json_handles_nonfinite_without_corrupting_text(self):

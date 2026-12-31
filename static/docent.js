@@ -1382,7 +1382,15 @@
     function teiSafeUrl(ref) {
         try {
             const u = new URL(String(ref || ''));
-            return (u.protocol === 'https:' || u.protocol === 'http:') && TEI_TRUSTED_HOSTS.includes(u.hostname) ? u.href : '';
+            if ((u.protocol !== 'https:' && u.protocol !== 'http:') || !TEI_TRUSTED_HOSTS.includes(u.hostname)) {
+                return '';
+            }
+            // Synthesized search URLs (dictionary/main.do?searchKeyword=...) are not entry permalinks
+            // and hit 503 when search.i815.or.kr is unavailable; only link verified entry detail URLs.
+            if (/\/dictionary\/main\.do$/i.test(u.pathname) && u.searchParams.has('searchKeyword')) {
+                return '';
+            }
+            return u.href;
         } catch (e) { return ''; }
     }
 
@@ -1399,7 +1407,10 @@
                 const ref = node.getAttribute('ref') || '';
                 const url = teiSafeUrl(ref);
                 if (url) return `<a class="tei-pers tei-linked" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" title="${tr('독립유공자 인명사전', 'Korean independence activists dictionary')}">${inner()}</a>`;
-                return `<span class="tei-pers" title="${tr('인물', 'Person')}${ref ? ' ' + escapeHtml(ref) : ''}">${inner()}</span>`;
+                const titleText = (!ref || ref.startsWith('#') || /^https?:\/\/search\.i815\.or\.kr\/dictionary\/main\.do\?searchKeyword=/i.test(ref))
+                    ? tr('인물', 'Person')
+                    : `${tr('인물', 'Person')} ${ref}`;
+                return `<span class="tei-pers" title="${escapeHtml(titleText)}">${inner()}</span>`;
             }
             case 'placeName': return `<span class="tei-place" title="${tr('장소', 'Place')}">${inner()}</span>`;
             case 'orgName': return `<span class="tei-org" title="${tr('기관', 'Organization')}">${inner()}</span>`;

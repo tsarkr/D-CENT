@@ -15,6 +15,7 @@ import logging
 import re
 import sys
 import time
+import unicodedata
 from collections import defaultdict
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
@@ -47,14 +48,24 @@ def is_three_hangul(name: str) -> bool:
     return len(hangul) == 3 and len(s) == len(hangul)
 
 
+def normalize_hanja(text: str) -> str:
+    """Normalize CJK Compatibility Ideographs (e.g. 柳, 李, 梁 in i815) to standard CJK Unified Ideographs."""
+    return unicodedata.normalize('NFKC', re.sub(r'\s+', '', (text or '').strip()))
+
+
+def is_synthesized_search_url(url: str) -> bool:
+    """Return True if url is a legacy fallback search query rather than a direct entry permalink."""
+    return 'dictionary/main.do?searchKeyword=' in (url or '')
+
+
 def extract_candidates(csv_path: Path) -> List[str]:
-    """Extract distinct 3-character Hangul names labeled as persName or term from CSV."""
+    """Extract distinct 3-character Hangul person names labeled as persName from CSV."""
     names = set()
     with csv_path.open('r', encoding='utf-8-sig') as f:
         reader = csv.DictReader(f)
         for row in reader:
             tag_class = (row.get('태그_유형(Class)') or '').strip()
-            if tag_class not in ('persName', 'term'):
+            if tag_class != 'persName':
                 continue
             gloss = (row.get('한글_독음(Gloss)') or '').strip()
             if gloss:
@@ -101,12 +112,16 @@ def parse_i815_items(xml_text: str) -> Tuple[int, int, List[Dict[str, str]]]:
     for item in root.findall('.//item'):
         name = text_of(item, 'name')
         aliases = text_of(item, 'aliases')
-        name_hanja = text_of(item, 'nameHanja')
-        detail_url = text_of(item, 'url') or text_of(item, 'link') or ''
-        if not detail_url:
-            detail_url = f"{I815_BASE}/dictionary/main.do?searchKeyword={requests.utils.quote(name)}"
-        
+        name_hanja = normalize_hanja(text_of(item, 'nameHanja'))
+        entry_id = text_of(item, 'id') or text_of(item, 'mngNo') or text_of(item, 'dictId') or ''
+        detail_url = text_of(item, 'url') or text_of(item, 'link') or text_of(item, 'detailUrl') or ''
+        if is_synthesized_search_url(detail_url):
+            detail_url = ''
+        if not detail_url and entry_id:
+            detail_url = f"{I815_BASE}/dictionary/detail.do?id={requests.utils.quote(entry_id)}"
+
         items.append({
+            'id': entry_id,
             'name': name,
             'aliases': aliases,
             'name_hanja': name_hanja,
@@ -150,14 +165,23 @@ def build_i815_index(limit_pages: int = 0) -> Tuple[List[Dict[str, str]], bool, 
 
 
 def load_i815_index_cache(cache_path: Path = CACHE_PATH) -> Optional[List[Dict[str, str]]]:
-    """Load the i815 index from local JSON cache if it exists and is complete."""
+    """Load the i815 index from local JSON cache if it exists, is complete, and carries real entry URLs."""
     if not cache_path.exists():
         return None
     try:
         with cache_path.open('r', encoding='utf-8') as f:
             payload = json.load(f)
-        if payload.get('complete', False) and isinstance(payload.get('items'), list):
-            return payload['items']
+        items = payload.get('items')
+        if payload.get('complete', False) and isinstance(items, list) and items:
+            # Reject legacy caches where 100% of URLs were synthesized searchKeyword fallbacks without entry IDs.
+            has_real_url = any(
+                (it.get('id') or (it.get('url') and not is_synthesized_search_url(it.get('url', ''))))
+                for it in items if isinstance(it, dict)
+            )
+            if not has_real_url:
+                logger.warning(f"Ignoring legacy cache {cache_path} containing only synthesized searchKeyword URLs.")
+                return None
+            return items
     except Exception as e:
         logger.warning(f"Failed to load cache from {cache_path}: {e}")
     return None
@@ -176,26 +200,49 @@ def save_i815_index_cache(index: List[Dict[str, str]], cache_path: Path = CACHE_
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
 
+def _extract_alias_names(alias_text: str) -> List[str]:
+    """Extract clean Korean name tokens from i815 alias fields like '마일룡(馬一龍), 자 : 경숙(敬淑)'."""
+    if not alias_text:
+        return []
+    cleaned = re.sub(r'\([^)]*\)', ' ', alias_text)
+    cleaned = re.sub(r'\b(?:자|호|이명|별명|본명|아명|법명|세례명)\s*[:：]', ' ', cleaned)
+    out = []
+    for token in re.split(r'[;,/|⋮·\s]+', cleaned):
+        token = token.strip()
+        if len(token) >= 2 and all('\uAC00' <= ch <= '\uD7A3' for ch in token) and token not in {'자', '호', '이명', '별명'}:
+            out.append(token)
+    return out
+
+
 def build_search_map(index: List[Dict[str, str]]) -> Dict[str, List[Dict[str, str]]]:
-    """Optimizes searching by pre-mapping all names and aliases to their records for O(1) lookups."""
+    """Map names and aliases to distinct biographical entries without collapsing homonyms."""
     search_map = defaultdict(list)
     seen_map = defaultdict(set)
 
-    for item in index:
+    for idx, item in enumerate(index):
         primary = (item.get('name') or '').strip()
         alias_text = item.get('aliases') or ''
-        aliases = [a.strip() for a in re.split(r'[;,/|⋮·\s]+', alias_text) if a.strip()]
-        
+        aliases = _extract_alias_names(alias_text)
+
         keys = set(aliases)
         if primary:
             keys.add(primary)
-            
-        record_id = item.get('url', '')
+
+        # Deduplicate only exact duplicate rows of the same entry, never distinct homonymous people.
+        entry_id = (item.get('id') or '').strip()
+        url = (item.get('url') or '').strip()
+        if entry_id:
+            record_id = f"id:{entry_id}"
+        elif url and not is_synthesized_search_url(url):
+            record_id = f"url:{url}"
+        else:
+            record_id = f"row:{idx}:{primary}:{normalize_hanja(item.get('name_hanja', ''))}:{alias_text}"
+
         for key in keys:
             if record_id not in seen_map[key]:
                 search_map[key].append(item)
                 seen_map[key].add(record_id)
-                
+
     return dict(search_map)
 
 
@@ -212,18 +259,19 @@ def find_raw_tables(cur) -> List[str]:
     return [r[0] for r in cur.fetchall()]
 
 
-def wrap_name_in_tei(tei_text: str, name: str, url: str) -> str:
+def wrap_name_in_tei(tei_text: str, name: str, url: str, name_hanja: str = '') -> str:
     """
-    Safely wraps a `name` inside TEI text with <persName ref="...">...</persName>.
-    It also updates existing <persName> tags if they have a reference starting with '#' 
-    and match the target name.
+    Safely wraps `name` inside TEI text with <persName ref="...">...</persName>.
+    Updates existing <persName ref="#..."> tags that match `name`, and when `name_hanja` is provided,
+    verifies Hanja equality (after NFKC normalization) so homophonous place/common terms are not mislinked.
     """
-    if not tei_text or name not in tei_text:
+    if not tei_text or not url or name not in tei_text:
         return tei_text
+
+    target_hanja = normalize_hanja(name_hanja)
 
     # 1. Update existing tags that have internal references
     # Example: <persName ref="#some_id">Name</persName> -> <persName ref="URL">Name</persName>
-    # We use a non-greedy match for the content to avoid over-matching.
     internal_ref_pattern = re.compile(r'<persName\s+ref="#[^"]+"([^>]*)>(.*?)</persName>', re.DOTALL)
 
     def update_internal_ref(match):
@@ -232,27 +280,39 @@ def wrap_name_in_tei(tei_text: str, name: str, url: str) -> str:
         plain = re.sub(r'<[^>]+>', '', inner).strip()
         if name not in {reading, base, plain}:
             return match.group(0)
+        if target_hanja and base and any('\u4E00' <= ch <= '\u9FFF' or '\uF900' <= ch <= '\uFAFF' for ch in base):
+            if normalize_hanja(base) != target_hanja:
+                return match.group(0)
         return f'<persName ref="{url}"{match.group(1)}>{inner}</persName>'
 
     tei_text = internal_ref_pattern.sub(update_internal_ref, tei_text)
 
     term_pattern = re.compile(
-        rf'<term><ruby><rb[^>]*>[^<]+</rb><rt[^>]*>{re.escape(name)}</rt></ruby></term>'
+        rf'<term><ruby><rb[^>]*>([^<]+)</rb><rt[^>]*>{re.escape(name)}</rt></ruby></term>'
     )
-    out, position, depth = [], 0, 0
+    out, position = [], 0
+    pers_depth = place_depth = org_depth = 0
     for match in term_pattern.finditer(tei_text):
         before = tei_text[position:match.start()]
-        depth += len(re.findall(r'<persName\b[^>]*(?<!/)>', before)) - before.count('</persName>')
+        pers_depth += len(re.findall(r'<persName\b[^>]*(?<!/)>', before)) - before.count('</persName>')
+        place_depth += len(re.findall(r'<placeName\b[^>]*(?<!/)>', before)) - before.count('</placeName>')
+        org_depth += len(re.findall(r'<orgName\b[^>]*(?<!/)>', before)) - before.count('</orgName>')
         out.append(before)
-        out.append(match.group(0) if depth > 0 else f'<persName ref="{url}">{match.group(0)}</persName>')
+        rb_hanja = normalize_hanja(match.group(1))
+        hanja_ok = (not target_hanja) or (rb_hanja == target_hanja)
+        if pers_depth > 0 or place_depth > 0 or org_depth > 0 or not hanja_ok:
+            out.append(match.group(0))
+        else:
+            out.append(f'<persName ref="{url}">{match.group(0)}</persName>')
         position = match.end()
     out.append(tei_text[position:])
     tei_text = ''.join(out)
 
-    # 2. Wrap occurrences that are not already in a persName or ruby tag
+    # 2. Wrap occurrences that are not already in a persName, placeName, orgName, or ruby tag
     tokens = re.split(r'(<[^>]+>)', tei_text)
     result = []
     in_persname = 0
+    in_entity = 0
     in_ruby = 0
     pattern = re.compile(
         rf'(?<![가-힣]){re.escape(name)}'
@@ -261,49 +321,52 @@ def wrap_name_in_tei(tei_text: str, name: str, url: str) -> str:
 
     for token in tokens:
         if token.startswith('<') and token.endswith('>'):
-            # XML Tag
             if token.startswith('<persName') and not token.endswith('/>'):
                 in_persname += 1
             elif token.startswith('</persName>'):
                 in_persname = max(0, in_persname - 1)
+            elif (token.startswith('<placeName') or token.startswith('<orgName')) and not token.endswith('/>'):
+                in_entity += 1
+            elif token.startswith('</placeName>') or token.startswith('</orgName>'):
+                in_entity = max(0, in_entity - 1)
             elif token.startswith('<ruby') and not token.endswith('/>'):
                 in_ruby += 1
             elif token.startswith('</ruby>'):
                 in_ruby = max(0, in_ruby - 1)
             result.append(token)
         else:
-            # Text Node
-            if in_persname > 0 or in_ruby > 0:
+            if in_persname > 0 or in_entity > 0 or in_ruby > 0:
                 result.append(token)
             else:
                 new_token = pattern.sub(f'<persName ref="{url}">{name}</persName>', token)
                 result.append(new_token)
-                
+
     return "".join(result)
 
 
-def apply_updates(conn, cur, tables: List[str], name: str, url: str, dry_run: bool = True) -> int:
+def apply_updates(conn, cur, tables: List[str], name: str, url: str, dry_run: bool = True, name_hanja: str = '') -> int:
     """Apply DB updates for a matched candidate name."""
+    if not url or is_synthesized_search_url(url):
+        return 0
     total_updates = 0
     for table in tables:
-        # Pre-filter rows that contain the name
         cur.execute(f"SELECT rowid, tei FROM \"{table}\" WHERE tei ILIKE %s", (f'%{name}%',))
         rows = cur.fetchall()
-        
+
         for rowid, tei in rows:
             tei_str = tei or ''
-            new_tei = wrap_name_in_tei(tei_str, name, url)
-            
+            new_tei = wrap_name_in_tei(tei_str, name, url, name_hanja=name_hanja)
+
             if new_tei != tei_str:
                 total_updates += 1
                 if dry_run:
                     logger.info(f"[DRY RUN] Would update {table} (rowid={rowid}) for name '{name}'")
                 else:
                     cur.execute(f"UPDATE \"{table}\" SET tei = %s WHERE rowid = %s", (new_tei, rowid))
-                    
+
     if not dry_run and total_updates > 0:
         conn.commit()
-        
+
     return total_updates
 
 
@@ -353,8 +416,11 @@ def main():
                 for name in candidates:
                     matches = search_map.get(name, [])
                     logger.info(f"'{name}': {len(matches)} matches")
-                    if len(matches) == 1:
-                        updates = apply_updates(conn, cur, tables, name, matches[0]['url'], dry_run=False)
+                    if len(matches) == 1 and matches[0].get('url') and not is_synthesized_search_url(matches[0]['url']):
+                        updates = apply_updates(
+                            conn, cur, tables, name, matches[0]['url'],
+                            dry_run=False, name_hanja=matches[0].get('name_hanja', ''),
+                        )
                         logger.info(f"Applied updates for '{name}': {updates} rows modified")
                     results.append((name, matches))
     except psycopg2.Error as e:
