@@ -217,11 +217,12 @@ function _llm_record_usage(?array $usage, array $msgs, string $output, string $v
         $in_tok = (int)$usage['input_tokens'];
         $out_tok = (int)$usage['output_tokens'];
     } else {
+        $char_len = static fn(string $s): int => function_exists('mb_strlen') ? mb_strlen($s, 'UTF-8') : strlen($s);
         $prompt_chars = 0;
         foreach ($msgs as $m) {
-            $prompt_chars += mb_strlen((string)($m['content'] ?? ''));
+            $prompt_chars += $char_len((string)($m['content'] ?? ''));
         }
-        $out_chars = mb_strlen($output);
+        $out_chars = $char_len($output);
         $in_tok = $prompt_chars > 0 ? max(1, (int)round($prompt_chars / 3)) : 0;
         $out_tok = $out_chars > 0 ? max(1, (int)round($out_chars / 3)) : 0;
         $estimated = true;

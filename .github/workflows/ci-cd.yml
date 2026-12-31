@@ -1,0 +1,142 @@
+name: CI & Deploy
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Safety Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: verify-${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "requirements.txt"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.2"
+          extensions: mbstring, pdo, pdo_pgsql, curl, bcmath, xml
+          coverage: none
+
+      - name: Install Python dependencies
+        run: |
+          # Skip sentence-transformers/torch (~3.5 GB CUDA wheels) for offline unit checks.
+          grep -v -E '^\s*sentence-transformers' requirements.txt > "$RUNNER_TEMP/requirements-ci.txt"
+          python -m pip install -r "$RUNNER_TEMP/requirements-ci.txt"
+
+      - name: Run Python pipeline and safety checks
+        run: |
+          python -B -m pipeline check
+          python -B -m unittest discover -s tests -v
+
+      - name: Validate PHP syntax, JSON assets, and safety checks
+        run: |
+          php -l docent.php
+          for f in includes/*.php; do
+            php -l "$f"
+          done
+          for f in includes/*.json; do
+            php -r 'json_decode(file_get_contents($argv[1]), true, 512, JSON_THROW_ON_ERROR); echo "valid: {$argv[1]}\n";' "$f"
+          done
+          php -r '$r = json_decode(file_get_contents("includes/citation_rules.json"), true); if (empty($r["ko"]) || empty($r["en"])) { fwrite(STDERR, "citation_rules.json needs ko and en\n"); exit(1); }'
+          php -r '$s = json_decode(file_get_contents("includes/historical_synonyms.json"), true); if (!is_array($s["synonyms"] ?? null)) { fwrite(STDERR, "historical_synonyms.json needs a synonyms object\n"); exit(1); }'
+          php -n tests/llm_safety.php
+          php tests/llm_safety.php
+          php tests/narrative_safety.php
+
+      - name: Validate JavaScript syntax and HTML sanitization
+        run: |
+          node --check static/docent.js
+          npm --prefix "$RUNNER_TEMP/docent-tests" install --ignore-scripts --no-audit --no-fund jsdom@26.1.0
+          NODE_PATH="$RUNNER_TEMP/docent-tests/node_modules" node tests/rendering_safety.cjs
+
+  deploy:
+    name: Deploy PHP Web Docent
+    needs: verify
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: deploy-web-docent-prod
+      cancel-in-progress: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP & Composer
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.2"
+          extensions: mbstring, pdo, pdo_pgsql, curl, bcmath, xml
+          tools: composer:v2
+          coverage: none
+
+      - name: Cache Composer packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/composer/files
+          key: composer-${{ runner.os }}-${{ hashFiles('composer.lock') }}
+          restore-keys: composer-${{ runner.os }}-
+
+      - name: Install Composer dependencies
+        run: composer install --no-dev --prefer-dist --no-interaction --optimize-autoloader
+
+      - name: Prepare deployment bundle
+        run: |
+          mkdir -p dist
+          cp docent.php composer.json composer.lock dist/
+          cp docent.html dist/index.html
+          sed -i "s/?v=dev/?v=${GITHUB_SHA::7}/g" dist/index.html
+          cp dist/index.html dist/docent.html
+          cp -R includes static vendor dist/
+          for f in includes/*.json; do test -f "dist/$f" || { echo "::error::missing $f in bundle"; exit 1; }; done
+          chmod -R u=rwX,go=rX dist
+          ls -la dist dist/includes dist/static
+
+      - name: Deploy via SSH/rsync
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT || '22' }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSHPASS: ${{ secrets.SSH_PASSWORD }}
+          TARGET_DIR: ${{ secrets.SSH_TARGET_DIR || '/var/www/html/' }}
+        run: |
+          if [ -z "$SSH_HOST" ] || [ -z "$SSH_USER" ] || [ -z "$SSHPASS" ]; then
+            echo "::error::Missing required GitHub Secrets (SSH_HOST, SSH_USER, SSH_PASSWORD)."
+            exit 1
+          fi
+          if ! command -v sshpass >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends sshpass
+          fi
+          SSH_OPTS="-p ${SSH_PORT} -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
+          printf '%s\n' "$SSHPASS" | sshpass -e ssh $SSH_OPTS "${SSH_USER}@${SSH_HOST}" \
+            "sudo -S chown -R ${SSH_USER}:${SSH_USER} ${TARGET_DIR} 2>/dev/null || true"
+          RSYNC_RSH="ssh ${SSH_OPTS}" \
+            sshpass -e rsync -avz --delay-updates --no-owner --no-group --chmod=Du=rwx,Dgo=rx,Fu=rw,Fgo=r \
+            --exclude='.env' \
+            --exclude='.streamlit/' \
+            --exclude='.pg_meta_cache.json' \
+            dist/ "${SSH_USER}@${SSH_HOST}:${TARGET_DIR}"
